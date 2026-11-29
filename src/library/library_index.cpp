@@ -1,5 +1,6 @@
 #include "library/library_index.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -15,10 +16,12 @@ namespace
 // "SFLI", tells an index from other SQLite files.
 constexpr std::int64_t s_applicationId = 0x53464C49;
 constexpr std::int64_t s_schemaVersion = 1;
+// SQLite limits the depth of an expression, and every word adds a level.
+constexpr std::size_t s_maxSearchWords = 32;
 constexpr int s_walAttempts = 100;
 constexpr std::chrono::milliseconds s_walRetryDelay{20};
 
-// The name index serves both the ORDER BY and LIMIT of a search, so a common word stops after
+// The name indexes serve both the ORDER BY and LIMIT of a search, so a common word stops after
 // the first page of matches instead of sorting all of them.
 constexpr std::string_view s_schema = R"sql(
 CREATE TABLE entries (
@@ -30,9 +33,10 @@ CREATE TABLE entries (
     sample_rate REAL
 );
 CREATE INDEX entries_by_name ON entries (name COLLATE NOCASE);
+CREATE INDEX entries_by_kind_and_name ON entries (kind, name COLLATE NOCASE);
 CREATE TABLE tags (
     entry_id INTEGER NOT NULL REFERENCES entries (id) ON DELETE CASCADE,
-    tag TEXT NOT NULL,
+    tag TEXT NOT NULL CHECK (tag <> '' AND instr(tag, char(31)) = 0),
     PRIMARY KEY (entry_id, tag)
 ) WITHOUT ROWID;
 CREATE INDEX tags_by_tag ON tags (tag);
@@ -48,7 +52,7 @@ ON CONFLICT (path) DO UPDATE SET
 RETURNING id
 )sql";
 
-// Tags come back joined by the unit separator, which no tag contains.
+// Tags come back joined by the unit separator, which the schema rejects inside a tag.
 constexpr char s_tagSeparator = '\x1F';
 constexpr std::string_view s_selectEntries = R"sql(
 SELECT path, name, kind, duration_seconds, sample_rate,
@@ -207,7 +211,8 @@ bool LibraryIndex::put(std::span<const LibraryEntry> entries)
 {
     std::optional<Statement> upsertEntry = m_database.prepare(s_upsertEntry);
     std::optional<Statement> deleteTags = m_database.prepare("DELETE FROM tags WHERE entry_id = ?");
-    std::optional<Statement> insertTag = m_database.prepare("INSERT OR IGNORE INTO tags (entry_id, tag) VALUES (?, ?)");
+    std::optional<Statement> insertTag =
+        m_database.prepare("INSERT INTO tags (entry_id, tag) VALUES (?, ?) ON CONFLICT DO NOTHING");
     if (!upsertEntry || !deleteTags || !insertTag)
     {
         return false;
@@ -279,10 +284,11 @@ bool LibraryIndex::remove(const std::filesystem::path& path)
     return true;
 }
 
-std::vector<LibraryEntry> LibraryIndex::search(std::string_view text, std::optional<LibraryEntryKind> kind,
-                                               std::size_t limit)
+std::optional<std::vector<LibraryEntry>> LibraryIndex::search(std::string_view text,
+                                                              std::optional<LibraryEntryKind> kind, std::size_t limit)
 {
-    const std::vector<std::string_view> searchWords = words(text);
+    std::vector<std::string_view> searchWords = words(text);
+    searchWords.resize(std::min(searchWords.size(), s_maxSearchWords));
 
     std::string sql(s_selectEntries);
     if (kind)
@@ -298,7 +304,7 @@ std::vector<LibraryEntry> LibraryIndex::search(std::string_view text, std::optio
     std::optional<Statement> statement = m_database.prepare(sql);
     if (!statement)
     {
-        return {};
+        return std::nullopt;
     }
     int parameter = 0;
     if (kind)
@@ -335,13 +341,15 @@ std::vector<LibraryEntry> LibraryIndex::search(std::string_view text, std::optio
     if (result == Statement::StepResult::Error)
     {
         m_database.captureError();
+        return std::nullopt;
     }
     return entries;
 }
 
-std::size_t LibraryIndex::size()
+std::optional<std::size_t> LibraryIndex::size()
 {
-    return static_cast<std::size_t>(m_database.queryInteger("SELECT COUNT(*) FROM entries").value_or(0));
+    const std::optional<std::int64_t> count = m_database.queryInteger("SELECT COUNT(*) FROM entries");
+    return count ? std::optional(static_cast<std::size_t>(*count)) : std::nullopt;
 }
 
 } // namespace sessionflow

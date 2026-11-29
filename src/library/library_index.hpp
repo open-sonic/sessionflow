@@ -44,16 +44,18 @@ class LibraryIndex
     static std::optional<LibraryIndex> open(const std::filesystem::path& path);
     static std::optional<LibraryIndex> openInMemory();
 
-    // Adds the entries, replacing those with the same path, in one transaction.
+    // Adds the entries, replacing those with the same path, in one transaction. Stores tags
+    // sorted and without duplicates. Fails if a tag is empty or contains a unit separator.
     bool put(std::span<const LibraryEntry> entries);
     bool remove(const std::filesystem::path& path);
 
     // Entries whose name contains every word of text, ignoring ASCII case, sorted by name.
-    // Empty text matches everything.
-    std::vector<LibraryEntry> search(std::string_view text, std::optional<LibraryEntryKind> kind = std::nullopt,
-                                     std::size_t limit = 200);
+    // Empty text matches everything. Only the first 32 words count. Returns nothing on error.
+    std::optional<std::vector<LibraryEntry>>
+    search(std::string_view text, std::optional<LibraryEntryKind> kind = std::nullopt, std::size_t limit = 200);
 
-    std::size_t size();
+    // Returns nothing on error.
+    std::optional<std::size_t> size();
 
     const std::string& lastError() const noexcept
     {
