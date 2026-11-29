@@ -13,7 +13,7 @@ Early development. Stack: [docs/stack.md](docs/stack.md). Modules and contracts:
 
 ## Build
 
-Requires CMake 3.25+, Ninja and a C++20 compiler. On Windows, run from a Visual Studio developer shell.
+Requires CMake 3.25+, Ninja and a C++20 compiler. On Windows, run from a Visual Studio developer shell. On macOS, 14.4 or later.
 
 ```sh
 cmake --preset debug

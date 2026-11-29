@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.25)
 
+# os_sync_wait_on_address, which plugin hosting needs, starts with this version.
+set(CMAKE_OSX_DEPLOYMENT_TARGET "14.4" CACHE STRING "Minimum macOS version")
+
 project(sessionflow VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
