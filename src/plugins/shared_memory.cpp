@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -71,6 +72,13 @@ void* map(const std::string& name, std::size_t size, bool create, void*&)
         shm_unlink(name.c_str());
         throw std::system_error(error, std::generic_category(), "shared memory");
     }
+    // Pages past the end of the region would map fine and crash on access.
+    struct stat status{};
+    if (!create && (fstat(fd, &status) != 0 || status.st_size < static_cast<off_t>(size)))
+    {
+        close(fd);
+        throw std::system_error(std::make_error_code(std::errc::invalid_argument), "shared memory");
+    }
     void* data = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     const int error = errno;
     close(fd);
@@ -132,6 +140,13 @@ SharedMemory& SharedMemory::operator=(SharedMemory&& other) noexcept
 SharedMemory::~SharedMemory()
 {
     release();
+}
+
+void SharedMemory::removeName() const noexcept
+{
+#if !defined(_WIN32)
+    shm_unlink(m_name.c_str());
+#endif
 }
 
 void SharedMemory::release() noexcept

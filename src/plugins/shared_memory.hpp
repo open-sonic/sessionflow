@@ -11,7 +11,8 @@ namespace sessionflow
 class SharedMemory
 {
   public:
-    // Throws std::system_error when the region can't be created or mapped.
+    // Throws std::system_error when the region can't be created or mapped, or when open() finds
+    // one smaller than size.
     static SharedMemory create(const std::string& name, std::size_t size);
     static SharedMemory open(const std::string& name, std::size_t size);
 
@@ -25,6 +26,10 @@ class SharedMemory
     {
         return m_data;
     }
+
+    // Frees the name while the mappings stay. Does nothing on Windows, where the name goes away
+    // with the last handle.
+    void removeName() const noexcept;
 
   private:
     SharedMemory() = default;

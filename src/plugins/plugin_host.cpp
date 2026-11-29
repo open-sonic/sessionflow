@@ -119,10 +119,13 @@ int runPluginHost(const std::string& connection, Processor& processor, const Hos
     try
     {
         const SharedMemory memory = SharedMemory::open(hostMemoryName(connection), sizeof(HostSharedBlock));
+        // Nobody else opens it. Without a name, a crashing engine can't leave it behind.
+        memory.removeName();
         auto& shared = *static_cast<HostSharedBlock*>(memory.data());
-        if (shared.version != hostProtocolVersion)
+        if (shared.version != hostProtocolVersion || shared.blockBytes != sizeof(HostSharedBlock))
         {
-            spdlog::error("plugin host: protocol {} does not match {}", shared.version, hostProtocolVersion);
+            spdlog::error("plugin host: protocol {} with {} bytes does not match {} with {}", shared.version,
+                          shared.blockBytes, hostProtocolVersion, sizeof(HostSharedBlock));
             return 2;
         }
 #if !defined(_WIN32)

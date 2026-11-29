@@ -6,8 +6,11 @@
 #include "plugins/shared_memory.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <new>
+#include <random>
 #include <string>
+#include <string_view>
 
 namespace sessionflow
 {
@@ -21,11 +24,21 @@ constexpr std::chrono::seconds s_prepareTimeout{2};
 constexpr std::chrono::seconds s_shutdownTimeout{1};
 constexpr std::chrono::milliseconds s_shutdownPollInterval{10};
 
+constexpr std::size_t s_connectionNameDigits = 16;
+
+// Random: a name built from the process id can belong to a crashed engine that had the same id.
+// Short: macOS limits shared memory names to 31 characters.
 std::string makeConnectionName()
 {
-    // Short: macOS limits shared memory names to 31 characters.
-    static std::atomic<unsigned> s_nextConnection{0};
-    return "sf-" + std::to_string(currentProcessId()) + "-" + std::to_string(s_nextConnection.fetch_add(1));
+    constexpr std::string_view digits = "0123456789abcdef";
+    std::random_device random;
+    std::uniform_int_distribution<std::size_t> digit(0, digits.size() - 1);
+    std::string name = "sf-";
+    for (std::size_t index = 0; index < s_connectionNameDigits; ++index)
+    {
+        name += digits[digit(random)];
+    }
+    return name;
 }
 
 } // namespace
@@ -34,9 +47,11 @@ struct HostedProcessor::Connection
 {
     explicit Connection(const std::string& name)
         : memory(SharedMemory::create(hostMemoryName(name), sizeof(HostSharedBlock))),
-          shared(*new (memory.data()) HostSharedBlock{}), request(IpcSignal::Mode::Create, hostRequestSignalName(name), shared.request),
+          shared(*new (memory.data()) HostSharedBlock{}),
+          request(IpcSignal::Mode::Create, hostRequestSignalName(name), shared.request),
           response(IpcSignal::Mode::Create, hostResponseSignalName(name), shared.response)
     {
+        shared.blockBytes = sizeof(HostSharedBlock);
         shared.engineProcessId = currentProcessId();
     }
 

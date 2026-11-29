@@ -37,7 +37,11 @@ struct HostParameterChange
 
 struct HostSharedBlock
 {
+    // Checked before anything else, so a host from another build exits cleanly. Must stay the
+    // first two members.
     std::uint32_t version = hostProtocolVersion;
+    std::uint32_t blockBytes = 0;
+
     std::int64_t engineProcessId = 0;
 
     // Counters behind IpcSignal. The engine bumps request, the host answers by bumping
@@ -59,6 +63,8 @@ struct HostSharedBlock
 };
 
 static_assert(std::atomic<bool>::is_always_lock_free);
+// The counters inside the parameter queue.
+static_assert(std::atomic<std::size_t>::is_always_lock_free);
 static_assert(std::is_trivially_copyable_v<ProcessSetup> && std::is_trivially_copyable_v<TransportState>);
 
 // Names of the shared memory region and the two signals that belong to one connection.
