@@ -4,9 +4,11 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <deque>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <utility>
 
@@ -19,7 +21,11 @@ namespace
 constexpr std::uint8_t s_noteOff = 0x80;
 constexpr std::uint8_t s_noteOn = 0x90;
 constexpr std::uint8_t s_controlChange = 0xB0;
+constexpr std::uint8_t s_allSoundOff = 120;
+constexpr std::uint8_t s_allNotesOff = 123;
+constexpr std::uint8_t s_firstRealTime = 0xF8;
 constexpr std::uint8_t s_meta = 0xFF;
+constexpr std::uint8_t s_metaText = 0x01;
 constexpr std::uint8_t s_metaTrackName = 0x03;
 constexpr std::uint8_t s_metaEndOfTrack = 0x2F;
 constexpr std::uint8_t s_metaTempo = 0x51;
@@ -28,6 +34,10 @@ constexpr std::uint8_t s_noteOffVelocity = 64;
 constexpr double s_microsecondsPerMinute = 60'000'000.0;
 // The largest power of two TimeMap accepts as a time signature denominator, as an exponent.
 constexpr std::uint8_t s_maxDenominatorPower = 6;
+constexpr std::uint32_t s_maxVariableLength = 0x0FFFFFFF;
+// Far beyond any song. Keeps tick arithmetic from overflowing and bounds the events that split
+// long gaps.
+constexpr TickCount s_maxTick = TickCount{1} << 40;
 
 class ByteReader
 {
@@ -114,13 +124,38 @@ class ByteReader
 struct OpenNote
 {
     TickCount start = 0;
+    std::uint64_t fileStart = 0;
     std::uint8_t velocity = 0;
 };
 
-struct ParsedTrack
+struct ParsedChannel
 {
-    MidiFileTrack track;
-    bool hasEvents = false;
+    std::vector<Note> notes;
+    std::vector<ControlChange> controlChanges;
+    // Overlapping notes of the same pitch end in the order they started.
+    std::map<std::uint8_t, std::deque<OpenNote>> openNotes;
+
+    void endNote(std::uint8_t pitch, const OpenNote& note, TickCount tick, std::uint64_t fileTick)
+    {
+        // A short note in a file of higher resolution must not round to nothing.
+        const TickCount shortest = fileTick > note.fileStart ? 1 : 0;
+        notes.push_back({.pitch = pitch,
+                         .velocity = note.velocity,
+                         .start = note.start,
+                         .length = std::max(tick - note.start, shortest)});
+    }
+
+    void endAllNotes(TickCount tick, std::uint64_t fileTick)
+    {
+        for (const auto& [pitch, open] : openNotes)
+        {
+            for (const OpenNote& note : open)
+            {
+                endNote(pitch, note, tick, fileTick);
+            }
+        }
+        openNotes.clear();
+    }
 };
 
 // Tempo and meter events from every track, keyed by position so a later one at the same tick
@@ -131,15 +166,13 @@ struct ParsedTempoMap
     std::map<TickCount, TimeSignatureEvent> timeSignatures;
 };
 
-std::optional<ParsedTrack> parseTrack(std::span<const std::uint8_t> bytes, std::uint32_t division,
-                                      ParsedTempoMap& tempoMap)
+// One entry per channel that has notes or controllers.
+std::optional<std::vector<MidiFileTrack>> parseTrack(std::span<const std::uint8_t> bytes, std::uint32_t division,
+                                                     ParsedTempoMap& tempoMap)
 {
     ByteReader reader(bytes);
-    ParsedTrack parsed;
-    std::vector<Note> notes;
-    std::vector<ControlChange> controlChanges;
-    // Overlapping notes of the same pitch and channel end in the order they started.
-    std::map<std::pair<std::uint8_t, std::uint8_t>, std::deque<OpenNote>> openNotes;
+    std::string name;
+    std::map<std::uint8_t, ParsedChannel> channels;
 
     std::uint64_t fileTick = 0;
     std::uint8_t runningStatus = 0;
@@ -153,8 +186,16 @@ std::optional<ParsedTrack> parseTrack(std::span<const std::uint8_t> bytes, std::
             return std::nullopt;
         }
         fileTick += *delta;
+        if (fileTick > static_cast<std::uint64_t>(s_maxTick))
+        {
+            return std::nullopt;
+        }
         const auto tick =
             static_cast<TickCount>((fileTick * static_cast<std::uint64_t>(ticksPerBeat) + division / 2) / division);
+        if (tick > s_maxTick)
+        {
+            return std::nullopt;
+        }
         endTick = std::max(endTick, tick);
 
         const std::optional<std::uint8_t> next = reader.peek();
@@ -172,9 +213,10 @@ std::optional<ParsedTrack> parseTrack(std::span<const std::uint8_t> bytes, std::
             return std::nullopt;
         }
 
+        // Meta and sysex events should cancel running status, but many programs write files that
+        // rely on it staying.
         if (status == s_meta)
         {
-            runningStatus = 0;
             const std::optional<std::uint8_t> type = reader.byte();
             const std::optional<std::uint32_t> length = type ? reader.variableLength() : std::nullopt;
             const std::optional<std::span<const std::uint8_t>> data = length ? reader.take(*length) : std::nullopt;
@@ -188,7 +230,7 @@ std::optional<ParsedTrack> parseTrack(std::span<const std::uint8_t> bytes, std::
             }
             if (*type == s_metaTrackName)
             {
-                parsed.track.name.assign(data->begin(), data->end());
+                name.assign(data->begin(), data->end());
             }
             else if (*type == s_metaTempo && data->size() == 3)
             {
@@ -210,7 +252,6 @@ std::optional<ParsedTrack> parseTrack(std::span<const std::uint8_t> bytes, std::
 
         if (status == 0xF0 || status == 0xF7)
         {
-            runningStatus = 0;
             const std::optional<std::uint32_t> length = reader.variableLength();
             if (!length || !reader.take(*length))
             {
@@ -218,61 +259,73 @@ std::optional<ParsedTrack> parseTrack(std::span<const std::uint8_t> bytes, std::
             }
             continue;
         }
+        if (status >= s_firstRealTime)
+        {
+            continue;
+        }
         if (status >= 0xF0)
         {
-            // System common and real-time messages have no place in a file.
+            // System common messages have no place in a file.
             return std::nullopt;
         }
 
         runningStatus = status;
-        const std::uint8_t type = status & 0xF0;
-        const std::uint8_t channel = status & 0x0F;
+        const auto type = static_cast<std::uint8_t>(status & 0xF0);
+        const auto channelIndex = static_cast<std::uint8_t>(status & 0x0F);
         const std::size_t dataSize = type == 0xC0 || type == 0xD0 ? 1 : 2;
         const std::optional<std::span<const std::uint8_t>> data = reader.take(dataSize);
-        if (!data)
+        if (!data || std::ranges::any_of(*data, [](std::uint8_t part) { return part > 0x7F; }))
         {
             return std::nullopt;
         }
 
         if (type == s_noteOn && (*data)[1] > 0)
         {
-            openNotes[{channel, (*data)[0]}].push_back({.start = tick, .velocity = (*data)[1]});
-            parsed.hasEvents = true;
+            channels[channelIndex].openNotes[(*data)[0]].push_back(
+                {.start = tick, .fileStart = fileTick, .velocity = (*data)[1]});
         }
         else if (type == s_noteOff || type == s_noteOn)
         {
-            const auto open = openNotes.find({channel, (*data)[0]});
-            if (open != openNotes.end() && !open->second.empty())
+            const auto channel = channels.find(channelIndex);
+            if (channel == channels.end())
+            {
+                continue;
+            }
+            const auto open = channel->second.openNotes.find((*data)[0]);
+            if (open != channel->second.openNotes.end() && !open->second.empty())
             {
                 const OpenNote note = open->second.front();
                 open->second.pop_front();
-                notes.push_back(
-                    {.pitch = (*data)[0], .velocity = note.velocity, .start = note.start, .length = tick - note.start});
+                channel->second.endNote((*data)[0], note, tick, fileTick);
             }
         }
         else if (type == s_controlChange)
         {
-            controlChanges.push_back({.position = tick, .controller = (*data)[0], .value = (*data)[1]});
-            parsed.hasEvents = true;
+            ParsedChannel& channel = channels[channelIndex];
+            channel.controlChanges.push_back({.position = tick, .controller = (*data)[0], .value = (*data)[1]});
+            if ((*data)[0] == s_allSoundOff || (*data)[0] == s_allNotesOff)
+            {
+                channel.endAllNotes(tick, fileTick);
+            }
         }
     }
 
-    // Notes still held when the track ends last until its end.
-    for (const auto& [key, open] : openNotes)
+    std::vector<MidiFileTrack> tracks;
+    for (auto& [index, channel] : channels)
     {
-        for (const OpenNote& note : open)
-        {
-            notes.push_back(
-                {.pitch = key.second, .velocity = note.velocity, .start = note.start, .length = endTick - note.start});
-        }
+        // Notes still held when the track ends last until its end.
+        channel.endAllNotes(endTick, fileTick);
+        std::vector<Note>& notes = channel.notes;
+        std::stable_sort(notes.begin(), notes.end(), [](const Note& a, const Note& b)
+                         { return a.start != b.start ? a.start < b.start : a.pitch < b.pitch; });
+        tracks.push_back({.name = name,
+                          .channel = index,
+                          .clip = {.length = endTick,
+                                   .notes = immer::flex_vector<Note>(notes.begin(), notes.end()),
+                                   .controlChanges = immer::flex_vector<ControlChange>(channel.controlChanges.begin(),
+                                                                                       channel.controlChanges.end())}});
     }
-    std::stable_sort(notes.begin(), notes.end(), [](const Note& a, const Note& b)
-                     { return a.start != b.start ? a.start < b.start : a.pitch < b.pitch; });
-
-    parsed.track.clip.length = endTick;
-    parsed.track.clip.notes = immer::flex_vector<Note>(notes.begin(), notes.end());
-    parsed.track.clip.controlChanges = immer::flex_vector<ControlChange>(controlChanges.begin(), controlChanges.end());
-    return parsed;
+    return tracks;
 }
 
 // A file without an event at tick 0 starts at the format's default of 120 BPM in 4/4.
@@ -318,9 +371,10 @@ class ByteWriter
         }
     }
 
+    // At most s_maxVariableLength.
     void variableLength(std::uint32_t value)
     {
-        std::array<std::uint8_t, 5> groups{};
+        std::array<std::uint8_t, 4> groups{};
         std::size_t count = 0;
         do
         {
@@ -358,22 +412,42 @@ struct TrackEvent
     std::vector<std::uint8_t> data;
 };
 
-std::vector<std::uint8_t> trackChunk(std::vector<TrackEvent> events, TickCount endTick)
+// Empty text events split a gap that is longer than one delta time can hold.
+void appendDelta(ByteWriter& writer, TickCount delta)
+{
+    while (delta > s_maxVariableLength)
+    {
+        writer.variableLength(s_maxVariableLength);
+        writer.append(std::array<std::uint8_t, 3>{s_meta, s_metaText, 0});
+        delta -= s_maxVariableLength;
+    }
+    writer.variableLength(static_cast<std::uint32_t>(delta));
+}
+
+std::optional<std::vector<std::uint8_t>> trackChunk(std::vector<TrackEvent> events, TickCount endTick)
 {
     std::stable_sort(events.begin(), events.end(), [](const TrackEvent& a, const TrackEvent& b)
                      { return a.tick != b.tick ? a.tick < b.tick : a.order < b.order; });
+    if (endTick > s_maxTick || (!events.empty() && events.back().tick > s_maxTick))
+    {
+        return std::nullopt;
+    }
 
     ByteWriter body;
     TickCount previous = 0;
     for (const TrackEvent& event : events)
     {
         const TickCount tick = std::max(event.tick, previous);
-        body.variableLength(static_cast<std::uint32_t>(tick - previous));
+        appendDelta(body, tick - previous);
         body.append(event.data);
         previous = tick;
     }
-    body.variableLength(static_cast<std::uint32_t>(std::max(endTick, previous) - previous));
+    appendDelta(body, std::max(endTick, previous) - previous);
     body.append(std::array<std::uint8_t, 3>{s_meta, s_metaEndOfTrack, 0});
+    if (body.bytes().size() > std::numeric_limits<std::uint32_t>::max())
+    {
+        return std::nullopt;
+    }
 
     ByteWriter chunk;
     chunk.append(std::array<std::uint8_t, 4>{'M', 'T', 'r', 'k'});
@@ -392,12 +466,23 @@ std::vector<std::uint8_t> metaEvent(std::uint8_t type, std::span<const std::uint
     return std::move(writer.bytes());
 }
 
-std::vector<std::uint8_t> tempoTrack(const TempoMap& tempoMap)
+bool fitsFile(TickCount tick) noexcept
+{
+    return tick >= -s_maxTick && tick <= s_maxTick;
+}
+
+std::optional<std::vector<std::uint8_t>> tempoTrack(const TempoMap& tempoMap)
 {
     std::vector<TrackEvent> events;
     TickCount endTick = 0;
     for (const TimeSignatureEvent& timeSignature : tempoMap.timeSignatures)
     {
+        if (!fitsFile(timeSignature.position) || timeSignature.numerator < 1 || timeSignature.numerator > 0xFF ||
+            timeSignature.denominator < 1 || timeSignature.denominator > (1 << s_maxDenominatorPower) ||
+            !std::has_single_bit(static_cast<unsigned>(timeSignature.denominator)))
+        {
+            return std::nullopt;
+        }
         const auto power =
             static_cast<std::uint8_t>(std::countr_zero(static_cast<unsigned>(timeSignature.denominator)));
         const std::array<std::uint8_t, 4> data{static_cast<std::uint8_t>(timeSignature.numerator), power, 24, 8};
@@ -406,6 +491,10 @@ std::vector<std::uint8_t> tempoTrack(const TempoMap& tempoMap)
     }
     for (const TempoEvent& tempo : tempoMap.tempos)
     {
+        if (!fitsFile(tempo.position) || !std::isfinite(tempo.bpm) || tempo.bpm <= 0.0)
+        {
+            return std::nullopt;
+        }
         // Three bytes in the file.
         const auto microsecondsPerQuarter = static_cast<std::uint32_t>(
             std::lround(std::clamp(s_microsecondsPerMinute / tempo.bpm, 1.0, double{0xFFFFFF})));
@@ -418,9 +507,18 @@ std::vector<std::uint8_t> tempoTrack(const TempoMap& tempoMap)
     return trackChunk(std::move(events), endTick);
 }
 
-std::vector<std::uint8_t> clipTrack(const MidiFileTrack& track)
+std::optional<std::vector<std::uint8_t>> clipTrack(const MidiFileTrack& track)
 {
     const MidiClip& clip = track.clip;
+    if (track.channel > 0x0F || track.name.size() > s_maxVariableLength || !fitsFile(clip.position) ||
+        !fitsFile(clip.length))
+    {
+        return std::nullopt;
+    }
+    const auto noteOn = static_cast<std::uint8_t>(s_noteOn | track.channel);
+    const auto noteOff = static_cast<std::uint8_t>(s_noteOff | track.channel);
+    const auto controlChange = static_cast<std::uint8_t>(s_controlChange | track.channel);
+
     std::vector<TrackEvent> events;
     if (!track.name.empty())
     {
@@ -430,23 +528,46 @@ std::vector<std::uint8_t> clipTrack(const MidiFileTrack& track)
     }
 
     TickCount endTick = clip.position + clip.length;
-    for (const Note& note : clip.notes)
+    std::vector<Note> notes(clip.notes.begin(), clip.notes.end());
+    // Of notes that start together, the longest comes last, so cutting the others keeps it whole.
+    std::stable_sort(notes.begin(), notes.end(), [](const Note& a, const Note& b)
+                     { return a.start != b.start ? a.start < b.start : a.length < b.length; });
+    std::vector<TickCount> ends(notes.size());
+    std::array<std::optional<TickCount>, 128> nextStarts{};
+    for (std::size_t index = notes.size(); index > 0; --index)
     {
-        const std::uint8_t pitch = note.pitch & 0x7F;
+        const Note& note = notes[index - 1];
+        if (!fitsFile(note.start) || !fitsFile(note.length))
+        {
+            return std::nullopt;
+        }
+        std::optional<TickCount>& nextStart = nextStarts[note.pitch & 0x7F];
+        const TickCount start = std::max<TickCount>(clip.position + note.start, 0);
+        const TickCount end = std::max(clip.position + note.start + note.length, start);
+        ends[index - 1] = nextStart ? std::min(end, *nextStart) : end;
+        nextStart = start;
+    }
+    for (std::size_t index = 0; index < notes.size(); ++index)
+    {
+        const Note& note = notes[index];
+        const auto pitch = static_cast<std::uint8_t>(note.pitch & 0x7F);
         const auto velocity = static_cast<std::uint8_t>(std::clamp<int>(note.velocity, 1, 127));
-        const TickCount start = clip.position + note.start;
-        const TickCount end = start + std::max<TickCount>(note.length, 0);
-        events.push_back({.tick = start, .order = 2, .data = {s_noteOn, pitch, velocity}});
-        events.push_back(
-            {.tick = end, .order = note.length > 0 ? 0 : 3, .data = {s_noteOff, pitch, s_noteOffVelocity}});
+        const TickCount start = std::max<TickCount>(clip.position + note.start, 0);
+        const TickCount end = ends[index];
+        events.push_back({.tick = start, .order = 2, .data = {noteOn, pitch, velocity}});
+        events.push_back({.tick = end, .order = end > start ? 0 : 3, .data = {noteOff, pitch, s_noteOffVelocity}});
         endTick = std::max(endTick, end);
     }
     for (const ControlChange& change : clip.controlChanges)
     {
+        if (!fitsFile(change.position))
+        {
+            return std::nullopt;
+        }
         const TickCount tick = clip.position + change.position;
         events.push_back({.tick = tick,
                           .order = 1,
-                          .data = {s_controlChange, static_cast<std::uint8_t>(change.controller & 0x7F),
+                          .data = {controlChange, static_cast<std::uint8_t>(change.controller & 0x7F),
                                    static_cast<std::uint8_t>(change.value & 0x7F)}});
         endTick = std::max(endTick, tick);
     }
@@ -491,22 +612,23 @@ std::optional<MidiFile> parseMidiFile(std::span<const std::uint8_t> bytes)
         }
         ++tracksRead;
 
-        std::optional<ParsedTrack> track = parseTrack(*body, *division, tempoMap);
-        if (!track)
+        std::optional<std::vector<MidiFileTrack>> tracks = parseTrack(*body, *division, tempoMap);
+        if (!tracks)
         {
             return std::nullopt;
         }
-        if (track->hasEvents)
-        {
-            file.tracks.push_back(std::move(track->track));
-        }
+        std::ranges::move(*tracks, std::back_inserter(file.tracks));
     }
     file.tempoMap = toTempoMap(tempoMap);
     return file;
 }
 
-std::vector<std::uint8_t> serializeMidiFile(const MidiFile& file)
+std::optional<std::vector<std::uint8_t>> serializeMidiFile(const MidiFile& file)
 {
+    if (file.tracks.size() >= 0xFFFF)
+    {
+        return std::nullopt;
+    }
     ByteWriter writer;
     writer.append(std::array<std::uint8_t, 4>{'M', 'T', 'h', 'd'});
     writer.bigEndian(6, 4);
@@ -514,10 +636,20 @@ std::vector<std::uint8_t> serializeMidiFile(const MidiFile& file)
     writer.bigEndian(static_cast<std::uint32_t>(file.tracks.size() + 1), 2);
     writer.bigEndian(static_cast<std::uint32_t>(ticksPerBeat), 2);
 
-    writer.append(tempoTrack(file.tempoMap));
+    const std::optional<std::vector<std::uint8_t>> tempos = tempoTrack(file.tempoMap);
+    if (!tempos)
+    {
+        return std::nullopt;
+    }
+    writer.append(*tempos);
     for (const MidiFileTrack& track : file.tracks)
     {
-        writer.append(clipTrack(track));
+        const std::optional<std::vector<std::uint8_t>> chunk = clipTrack(track);
+        if (!chunk)
+        {
+            return std::nullopt;
+        }
+        writer.append(*chunk);
     }
     return std::move(writer.bytes());
 }
@@ -535,9 +667,13 @@ std::optional<MidiFile> readMidiFile(const std::filesystem::path& path)
 
 bool writeMidiFile(const std::filesystem::path& path, const MidiFile& file)
 {
-    const std::vector<std::uint8_t> bytes = serializeMidiFile(file);
+    const std::optional<std::vector<std::uint8_t>> bytes = serializeMidiFile(file);
+    if (!bytes)
+    {
+        return false;
+    }
     std::ofstream stream(path, std::ios::binary);
-    stream.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    stream.write(reinterpret_cast<const char*>(bytes->data()), static_cast<std::streamsize>(bytes->size()));
     return static_cast<bool>(stream);
 }
 

@@ -24,13 +24,15 @@ struct Note
     bool operator==(const Note&) const = default;
 };
 
-// A MIDI controller value inside a clip. Kept as MIDI instead of an automation lane, so
-// imported files and recorded controllers play back exactly as they came in.
+// A MIDI controller value inside a clip, for the track's instrument. Kept as MIDI, because
+// automation lanes hold normalized parameters. Mixer automation is separate, so CC 7 and
+// track volume both apply. Control changes only for now: no channel, pitch bend, aftertouch
+// or program change.
 struct ControlChange
 {
-    TickCount position = 0; // relative to the clip start
-    std::uint8_t controller = 1;
-    std::uint8_t value = 0;
+    TickCount position = 0;      // relative to the clip start
+    std::uint8_t controller = 0; // 0 to 127
+    std::uint8_t value = 0;      // 0 to 127
 
     bool operator==(const ControlChange&) const = default;
 };
@@ -39,8 +41,10 @@ struct MidiClip
 {
     TickCount position = 0;
     TickCount length = 0;
-    immer::flex_vector<Note> notes{};
-    immer::flex_vector<ControlChange> controlChanges{}; // sorted by position
+    immer::flex_vector<Note> notes{}; // sorted by start, then pitch
+    // Sorted by position. Events at the same position keep their order, which RPN, NRPN and
+    // 14-bit controller pairs depend on.
+    immer::flex_vector<ControlChange> controlChanges{};
 
     bool operator==(const MidiClip&) const = default;
 };

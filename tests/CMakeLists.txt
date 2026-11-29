@@ -16,6 +16,7 @@ add_executable(sessionflow_tests
     device_block_tests.cpp
     device_listing_tests.cpp
     gain_tests.cpp
+    metronome_tests.cpp
     midi_file_tests.cpp
     midi_input_collector_tests.cpp
     plugin_folders_tests.cpp
@@ -23,7 +24,9 @@ add_executable(sessionflow_tests
     resampler_tests.cpp
     smoother_tests.cpp
     spsc_queue_tests.cpp
+    time_map_tests.cpp
     time_tests.cpp
+    transport_tests.cpp
     version_tests.cpp
 )
 target_include_directories(sessionflow_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

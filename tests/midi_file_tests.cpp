@@ -5,6 +5,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <initializer_list>
+#include <limits>
+#include <random>
+#include <string>
 #include <vector>
 
 using namespace sessionflow;
@@ -39,6 +42,12 @@ std::vector<std::uint8_t> smf(std::uint16_t format, std::uint16_t division, cons
     return file;
 }
 
+std::optional<MidiFile> roundTrip(const MidiFile& file)
+{
+    const std::optional<std::vector<std::uint8_t>> written = serializeMidiFile(file);
+    return written ? parseMidiFile(*written) : std::nullopt;
+}
+
 MidiClip phrase()
 {
     return {
@@ -70,7 +79,7 @@ TEST_CASE("export and import round-trip notes, velocities and controllers")
                      .timeSignatures = {TimeSignatureEvent{.position = 0, .numerator = 6, .denominator = 8}}},
     };
 
-    const std::optional<MidiFile> imported = parseMidiFile(serializeMidiFile(original));
+    const std::optional<MidiFile> imported = roundTrip(original);
 
     REQUIRE(imported);
     CHECK(*imported == original);
@@ -82,7 +91,7 @@ TEST_CASE("a clip's position moves its events in the file")
                   .length = ticksPerBeat,
                   .notes = {Note{.pitch = 60, .start = 0, .length = ticksPerBeat}}};
 
-    const std::optional<MidiFile> imported = parseMidiFile(serializeMidiFile({.tracks = {{.clip = clip}}}));
+    const std::optional<MidiFile> imported = roundTrip({.tracks = {{.clip = clip}}});
 
     REQUIRE(imported);
     REQUIRE(imported->tracks.size() == 1);
@@ -113,6 +122,7 @@ TEST_CASE("files from other programs import with their resolution and running st
     REQUIRE(file->tracks.size() == 1);
     const MidiFileTrack& track = file->tracks[0];
     CHECK(track.name == "Lead");
+    CHECK(track.channel == 3);
     CHECK(track.clip.length == 2 * ticksPerBeat);
     REQUIRE(track.clip.notes.size() == 2);
     CHECK(track.clip.notes[0] == Note{.pitch = 60, .velocity = 100, .start = 0, .length = ticksPerBeat});
@@ -173,7 +183,9 @@ TEST_CASE("files the model can't hold are rejected")
 
 TEST_CASE("truncated files are rejected")
 {
-    const std::vector<std::uint8_t> file = serializeMidiFile({.tracks = {{.clip = phrase()}}});
+    const std::optional<std::vector<std::uint8_t>> written = serializeMidiFile({.tracks = {{.clip = phrase()}}});
+    REQUIRE(written);
+    const std::vector<std::uint8_t>& file = *written;
 
     for (const std::size_t size : {std::size_t{0}, std::size_t{13}, std::size_t{30}, file.size() - 1})
     {
@@ -183,9 +195,164 @@ TEST_CASE("truncated files are rejected")
     CHECK_FALSE(parseMidiFile(smf(0, ticksPerBeat, bytes({0xFF, 0xFF, 0xFF})))); // endless delta time
 }
 
+TEST_CASE("every channel of a track becomes its own clip")
+{
+    const std::vector<std::uint8_t> body = bytes({
+        0x00, 0x99, 36, 100, // drums on channel 10
+        0x00, 0x90, 36, 80,  // same pitch on channel 1
+        0x00, 0xB0, 7,  90,  0x60, 0x80, 36, 0, 0x60, 0x89, 36, 0, 0x00, 0xFF, 0x2F, 0x00,
+    });
+
+    const std::optional<MidiFile> file = parseMidiFile(smf(0, ticksPerBeat, body));
+
+    REQUIRE(file);
+    REQUIRE(file->tracks.size() == 2);
+    CHECK(file->tracks[0].channel == 0);
+    CHECK(file->tracks[0].clip.notes[0] == Note{.pitch = 36, .velocity = 80, .start = 0, .length = 96});
+    CHECK(file->tracks[0].clip.controlChanges.size() == 1);
+    CHECK(file->tracks[1].channel == 9);
+    CHECK(file->tracks[1].clip.notes[0] == Note{.pitch = 36, .velocity = 100, .start = 0, .length = 192});
+    CHECK(file->tracks[1].clip.controlChanges.empty());
+    CHECK(roundTrip(*file) == file);
+}
+
+TEST_CASE("gaps longer than one delta time survive export")
+{
+    for (const TickCount start : {TickCount{0x0FFFFFFF}, TickCount{0x10000000}, (TickCount{1} << 32) + 960})
+    {
+        const MidiFile original{
+            .tracks = {
+                {.clip = {.length = 2 * start, .notes = {Note{.pitch = 60, .start = start, .length = ticksPerBeat}}}}}};
+
+        const std::optional<MidiFile> imported = roundTrip(original);
+
+        REQUIRE(imported);
+        CHECK(*imported == original);
+    }
+}
+
+TEST_CASE("a note ends where the next one of its pitch starts in the file")
+{
+    const MidiFile original{.tracks = {{.clip = {.length = ticksPerBeat,
+                                                 .notes = {Note{.pitch = 60, .start = 0, .length = 960},
+                                                           Note{.pitch = 64, .start = 0, .length = 960},
+                                                           Note{.pitch = 60, .start = 100, .length = 100}}}}}};
+
+    const std::optional<MidiFile> imported = roundTrip(original);
+
+    REQUIRE(imported);
+    const auto& notes = imported->tracks[0].clip.notes;
+    REQUIRE(notes.size() == 3);
+    CHECK(notes[0] == Note{.pitch = 60, .start = 0, .length = 100});
+    CHECK(notes[1] == Note{.pitch = 64, .start = 0, .length = 960});
+    CHECK(notes[2] == Note{.pitch = 60, .start = 100, .length = 100});
+}
+
+TEST_CASE("of notes of one pitch that start together the longest keeps its length")
+{
+    const MidiFile original{.tracks = {{.clip = {.length = ticksPerBeat,
+                                                 .notes = {Note{.pitch = 60, .velocity = 90, .length = 960},
+                                                           Note{.pitch = 60, .velocity = 50, .length = 100}}}}}};
+
+    const std::optional<MidiFile> imported = roundTrip(original);
+
+    REQUIRE(imported);
+    const auto& notes = imported->tracks[0].clip.notes;
+    REQUIRE(notes.size() == 2);
+    CHECK(notes[0] == Note{.pitch = 60, .velocity = 50, .length = 0});
+    CHECK(notes[1] == Note{.pitch = 60, .velocity = 90, .length = 960});
+}
+
+TEST_CASE("data bytes with the high bit set are rejected")
+{
+    CHECK_FALSE(parseMidiFile(smf(0, ticksPerBeat, bytes({0x00, 0x90, 60, 0x90, 0x00, 0xFF, 0x2F, 0x00}))));
+    CHECK_FALSE(parseMidiFile(smf(0, ticksPerBeat, bytes({0x00, 0xB0, 7, 0x90, 0x00, 0xFF, 0x2F, 0x00}))));
+    CHECK_FALSE(parseMidiFile(smf(0, ticksPerBeat, bytes({0x00, 0xC0, 0x80, 0x00, 0xFF, 0x2F, 0x00}))));
+}
+
+TEST_CASE("running status continues after meta, sysex and real-time events")
+{
+    const std::vector<std::uint8_t> body = bytes({
+        0x00, 0x90, 60,   100,       //
+        0x00, 0xFF, 0x01, 0x01, 'x', // text
+        0x10, 62,   100,             //
+        0x00, 0xF0, 0x01, 0xF7,      // sysex
+        0x10, 64,   100,             //
+        0x00, 0xF8,                  // clock
+        0x10, 65,   100,             //
+        0x10, 0xFF, 0x2F, 0x00,
+    });
+
+    const std::optional<MidiFile> file = parseMidiFile(smf(0, ticksPerBeat, body));
+
+    REQUIRE(file);
+    CHECK(file->tracks[0].clip.notes.size() == 4);
+}
+
+TEST_CASE("all notes off ends the notes of its channel")
+{
+    const std::vector<std::uint8_t> body = bytes({
+        0x00,
+        0x90,
+        60,
+        100,
+        0x00,
+        0x91,
+        60,
+        100, // channels 1 and 2
+        0x10,
+        0xB0,
+        123,
+        0,
+        0x10,
+        0xFF,
+        0x2F,
+        0x00,
+    });
+
+    const std::optional<MidiFile> file = parseMidiFile(smf(0, ticksPerBeat, body));
+
+    REQUIRE(file);
+    REQUIRE(file->tracks.size() == 2);
+    CHECK(file->tracks[0].clip.notes[0].length == 16);
+    CHECK(file->tracks[1].clip.notes[0].length == 32);
+}
+
+TEST_CASE("short notes of a high resolution file keep a length")
+{
+    const std::vector<std::uint8_t> body = bytes({0x00, 0x90, 60, 100, 0x01, 0x80, 60, 0, 0x00, 0xFF, 0x2F, 0x00});
+
+    const std::optional<MidiFile> file = parseMidiFile(smf(0, 32767, body));
+
+    REQUIRE(file);
+    CHECK(file->tracks[0].clip.notes[0].length == 1);
+}
+
+TEST_CASE("values that don't fit the format are not exported")
+{
+    const auto withTempo = [](double bpm) { return MidiFile{.tempoMap = {.tempos = {TempoEvent{.bpm = bpm}}}}; };
+    const auto withMeter = [](int numerator, int denominator)
+    {
+        return MidiFile{
+            .tempoMap = {.timeSignatures = {TimeSignatureEvent{.numerator = numerator, .denominator = denominator}}}};
+    };
+    const TickCount huge = std::numeric_limits<TickCount>::max();
+
+    CHECK(serializeMidiFile(withTempo(120.0)));
+    CHECK_FALSE(serializeMidiFile(withTempo(0.0)));
+    CHECK_FALSE(serializeMidiFile(withTempo(std::numeric_limits<double>::quiet_NaN())));
+    CHECK(serializeMidiFile(withMeter(7, 8)));
+    CHECK_FALSE(serializeMidiFile(withMeter(3, 6)));
+    CHECK_FALSE(serializeMidiFile(withMeter(3, 0)));
+    CHECK_FALSE(serializeMidiFile(withMeter(300, 4)));
+    CHECK_FALSE(serializeMidiFile({.tracks = {{.channel = 16}}}));
+    CHECK_FALSE(serializeMidiFile({.tracks = {{.clip = {.position = huge, .length = huge}}}}));
+}
+
 TEST_CASE("midi files are written to and read from disk")
 {
-    const std::filesystem::path path = std::filesystem::temp_directory_path() / "sessionflow_midi_file_test.mid";
+    const std::filesystem::path path = std::filesystem::temp_directory_path() /
+                                       ("sessionflow_midi_file_" + std::to_string(std::random_device{}()) + ".mid");
     const MidiFile original{.tracks = {{.name = "Keys", .clip = phrase()}}};
 
     REQUIRE(writeMidiFile(path, original));
