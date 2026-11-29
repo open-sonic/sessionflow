@@ -38,7 +38,7 @@ struct HostParameterChange
 struct HostSharedBlock
 {
     std::uint32_t version = hostProtocolVersion;
-    long long engineProcessId = 0;
+    std::int64_t engineProcessId = 0;
 
     // Counters behind IpcSignal. The engine bumps request, the host answers by bumping
     // response to the same value.

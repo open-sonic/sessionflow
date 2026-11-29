@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -9,6 +10,8 @@ namespace sessionflow
 {
 
 // A process started by this one. Not killed on destruction: the owner decides when it ends.
+// On Windows the system ends it when this process ends. Elsewhere the child has to watch its
+// parent, as runPluginHost() does. It inherits the standard streams and no other open files.
 class ChildProcess
 {
   public:
@@ -36,9 +39,6 @@ class ChildProcess
 };
 
 // Id of the calling process, so a child can tell when its parent is gone.
-long long currentProcessId() noexcept;
-
-// False once the process with this id has exited.
-bool isProcessAlive(long long processId) noexcept;
+std::int64_t currentProcessId() noexcept;
 
 } // namespace sessionflow

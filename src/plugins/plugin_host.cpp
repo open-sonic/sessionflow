@@ -1,16 +1,30 @@
 #include "plugins/plugin_host.hpp"
 
-#include "plugins/child_process.hpp"
 #include "plugins/host_protocol.hpp"
 #include "plugins/ipc_signal.hpp"
 #include "plugins/shared_memory.hpp"
 
 #include <spdlog/spdlog.h>
 
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <exception>
+#include <optional>
+#include <span>
 
 #if defined(_WIN32)
 #include <windows.h>
+#else
+#include <cerrno>
+#include <cstdlib>
+#include <sys/types.h>
+#include <thread>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/event.h>
+#endif
 #endif
 
 namespace sessionflow
@@ -19,8 +33,54 @@ namespace sessionflow
 namespace
 {
 
-// How often an idle host checks that the engine is still alive.
-constexpr std::chrono::milliseconds s_idleCheckInterval{250};
+constexpr std::chrono::milliseconds s_idleWait{250};
+
+#if defined(__APPLE__)
+
+// Not getppid() as on Linux: an attached debugger becomes the parent here.
+void waitForEngineExit(pid_t engine)
+{
+    const int queue = kqueue();
+    struct kevent change{};
+    EV_SET(&change, static_cast<uintptr_t>(engine), EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, nullptr);
+    struct kevent event{};
+    // An engine that is already gone is reported as an event too.
+    while (kevent(queue, &change, 1, &event, 1, nullptr) < 0 && errno == EINTR)
+    {
+    }
+}
+
+#elif !defined(_WIN32)
+
+constexpr std::chrono::milliseconds s_engineCheckInterval{250};
+
+// The engine is the parent process. When it ends, the system assigns another one, so unlike a
+// check for a live pid this can't be fooled by a reused one.
+void waitForEngineExit(pid_t engine)
+{
+    while (getppid() == engine)
+    {
+        std::this_thread::sleep_for(s_engineCheckInterval);
+    }
+}
+
+#endif
+
+#if !defined(_WIN32)
+
+void exitWithEngine(std::int64_t engineProcessId)
+{
+    // Detached: it runs until the process ends, and the processing thread may hang in a plugin.
+    std::thread(
+        [engineProcessId]
+        {
+            waitForEngineExit(static_cast<pid_t>(engineProcessId));
+            std::_Exit(0);
+        })
+        .detach();
+}
+
+#endif
 
 void runBlock(HostSharedBlock& shared, Processor& processor, const HostParameterHandler& onParameter,
               std::array<float*, hostMaxChannels>& channels)
@@ -47,13 +107,15 @@ void runBlock(HostSharedBlock& shared, Processor& processor, const HostParameter
 
 } // namespace
 
-int runPluginHost(const std::string& connection, Processor& processor, const HostParameterHandler& onParameter)
+void disableCrashDialogs() noexcept
 {
 #if defined(_WIN32)
-    // A crashing plugin must end this process, not leave it waiting on an error dialog.
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
 #endif
+}
 
+int runPluginHost(const std::string& connection, Processor& processor, const HostParameterHandler& onParameter)
+{
     try
     {
         const SharedMemory memory = SharedMemory::open(hostMemoryName(connection), sizeof(HostSharedBlock));
@@ -63,6 +125,9 @@ int runPluginHost(const std::string& connection, Processor& processor, const Hos
             spdlog::error("plugin host: protocol {} does not match {}", shared.version, hostProtocolVersion);
             return 2;
         }
+#if !defined(_WIN32)
+        exitWithEngine(shared.engineProcessId);
+#endif
         IpcSignal request(hostRequestSignalName(connection), shared.request);
         IpcSignal response(hostResponseSignalName(connection), shared.response);
 
@@ -75,12 +140,8 @@ int runPluginHost(const std::string& connection, Processor& processor, const Hos
         std::uint32_t handled = response.value();
         while (!shared.shutdown.load(std::memory_order_acquire))
         {
-            if (request.waitWhile(handled, s_idleCheckInterval) == handled)
+            if (request.waitWhile(handled, s_idleWait) == handled)
             {
-                if (!isProcessAlive(shared.engineProcessId))
-                {
-                    return 0;
-                }
                 continue;
             }
             if (shared.shutdown.load(std::memory_order_acquire))

@@ -41,6 +41,7 @@ class TestProcessor final : public Processor
 
 int main(int argc, char** argv)
 {
+    disableCrashDialogs();
     if (argc < 2)
     {
         return 64;
