@@ -10,3 +10,9 @@ target_link_libraries(sessionflow_plugins
     PUBLIC sessionflow_core sessionflow_engine
     PRIVATE Threads::Threads sessionflow_warnings
 )
+if(WIN32)
+    target_compile_definitions(sessionflow_plugins PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # shm_open is in librt before glibc 2.34.
+    target_link_libraries(sessionflow_plugins PRIVATE rt)
+endif()
