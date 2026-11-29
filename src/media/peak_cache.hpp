@@ -79,8 +79,22 @@ std::optional<WaveformPeaks> loadPeakFile(const std::filesystem::path& peakFile,
 // Unique per source path, so two sources with the same name don't share a cache file.
 std::filesystem::path peakFilePath(const std::filesystem::path& cacheDirectory, const std::filesystem::path& source);
 
+enum class PeakStatus
+{
+    pending,
+    ready,
+    failed,
+};
+
+struct PeakLookup
+{
+    PeakStatus status = PeakStatus::pending;
+    // While pending after invalidate(), the peaks from before. Null if there are none.
+    std::shared_ptr<const WaveformPeaks> peaks{};
+};
+
 // Loads peaks from cacheDirectory, or builds and saves them, on one worker thread. For the UI
-// thread: find() never waits for the worker.
+// thread: find() never waits for a load or a build.
 class PeakCache
 {
   public:
@@ -90,17 +104,30 @@ class PeakCache
     PeakCache(const PeakCache&) = delete;
     PeakCache& operator=(const PeakCache&) = delete;
 
-    // Returns null until the peaks are ready. The first call for a source queues it. Sources
-    // that fail to decode stay null.
-    std::shared_ptr<const WaveformPeaks> find(const std::filesystem::path& source);
+    // The first call for a source queues it. Its result then stays until invalidate().
+    PeakLookup find(const std::filesystem::path& source);
+
+    // Builds the peaks again after the source was edited, grew or became available. Does
+    // nothing for sources find() was never called for.
+    void invalidate(const std::filesystem::path& source);
 
   private:
+    struct Entry
+    {
+        PeakLookup lookup{};
+        bool queued = false;
+        // Skips the peak file, whose stamp can't tell every edit.
+        bool rebuild = false;
+    };
+
+    std::shared_ptr<const WaveformPeaks> loadOrBuild(const std::filesystem::path& source, bool rebuild,
+                                                     std::stop_token stop) const;
     void run(std::stop_token stop);
 
     std::filesystem::path m_cacheDirectory;
     std::mutex m_mutex;
     std::condition_variable_any m_wake;
-    std::map<std::filesystem::path, std::shared_ptr<const WaveformPeaks>> m_entries;
+    std::map<std::filesystem::path, Entry> m_entries;
     std::deque<std::filesystem::path> m_queue;
     // Last member, so the worker stops before the state it uses is destroyed.
     std::jthread m_worker;

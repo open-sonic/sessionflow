@@ -346,16 +346,62 @@ PeakCache::PeakCache(std::filesystem::path cacheDirectory)
 
 PeakCache::~PeakCache() = default;
 
-std::shared_ptr<const WaveformPeaks> PeakCache::find(const std::filesystem::path& source)
+PeakLookup PeakCache::find(const std::filesystem::path& source)
 {
     const std::scoped_lock lock(m_mutex);
     const auto [entry, inserted] = m_entries.try_emplace(source);
     if (inserted)
     {
         m_queue.push_back(source);
+        entry->second.queued = true;
         m_wake.notify_one();
     }
-    return entry->second;
+    return entry->second.lookup;
+}
+
+void PeakCache::invalidate(const std::filesystem::path& source)
+{
+    const std::scoped_lock lock(m_mutex);
+    const auto found = m_entries.find(source);
+    if (found == m_entries.end())
+    {
+        return;
+    }
+    Entry& entry = found->second;
+    entry.rebuild = true;
+    entry.lookup.status = PeakStatus::pending;
+    if (!entry.queued)
+    {
+        m_queue.push_back(source);
+        entry.queued = true;
+        m_wake.notify_one();
+    }
+}
+
+std::shared_ptr<const WaveformPeaks> PeakCache::loadOrBuild(const std::filesystem::path& source, bool rebuild,
+                                                            std::stop_token stop) const
+{
+    const std::optional<SourceStamp> stamp = stampSource(source);
+    if (!stamp)
+    {
+        return nullptr;
+    }
+    const std::filesystem::path peakFile = peakFilePath(m_cacheDirectory, source);
+    std::optional<WaveformPeaks> peaks;
+    if (!rebuild)
+    {
+        peaks = loadPeakFile(peakFile, *stamp);
+    }
+    if (!peaks)
+    {
+        peaks = buildWaveformPeaks(source, stop);
+        if (!peaks)
+        {
+            return nullptr;
+        }
+        savePeakFile(peakFile, *stamp, *peaks);
+    }
+    return std::make_shared<const WaveformPeaks>(std::move(*peaks));
 }
 
 void PeakCache::run(std::stop_token stop)
@@ -363,36 +409,37 @@ void PeakCache::run(std::stop_token stop)
     while (true)
     {
         std::filesystem::path source;
+        bool rebuild = false;
         {
             std::unique_lock lock(m_mutex);
-            if (!m_wake.wait(lock, stop, [this] { return !m_queue.empty(); }))
+            // The wait also succeeds after a stop request while sources are queued.
+            if (!m_wake.wait(lock, stop, [this] { return !m_queue.empty(); }) || stop.stop_requested())
             {
                 return;
             }
             source = std::move(m_queue.front());
             m_queue.pop_front();
+            Entry& entry = m_entries.find(source)->second;
+            entry.queued = false;
+            rebuild = std::exchange(entry.rebuild, false);
         }
 
-        const std::optional<SourceStamp> stamp = stampSource(source);
-        if (!stamp)
+        std::shared_ptr<const WaveformPeaks> peaks;
+        try
         {
-            continue;
+            peaks = loadOrBuild(source, rebuild, stop);
         }
-        const std::filesystem::path peakFile = peakFilePath(m_cacheDirectory, source);
-        std::optional<WaveformPeaks> peaks = loadPeakFile(peakFile, *stamp);
-        if (!peaks)
+        catch (...)
         {
-            peaks = buildWaveformPeaks(source, stop);
-            if (!peaks)
-            {
-                continue;
-            }
-            savePeakFile(peakFile, *stamp, *peaks);
+            // One unusable source, such as one too large for memory, must not end the app.
+            peaks = nullptr;
         }
 
-        auto shared = std::make_shared<const WaveformPeaks>(std::move(*peaks));
         const std::scoped_lock lock(m_mutex);
-        m_entries[source] = std::move(shared);
+        Entry& entry = m_entries.find(source)->second;
+        const PeakStatus finished = peaks ? PeakStatus::ready : PeakStatus::failed;
+        // Queued again means invalidated during the build.
+        entry.lookup = {.status = entry.queued ? PeakStatus::pending : finished, .peaks = std::move(peaks)};
     }
 }
 

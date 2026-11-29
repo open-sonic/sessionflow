@@ -76,6 +76,18 @@ void writeFloatWav(const std::filesystem::path& path, std::uint16_t channels, co
     std::ofstream(path, std::ios::binary).write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
 }
 
+PeakLookup waitUntilDone(PeakCache& cache, const std::filesystem::path& source)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    PeakLookup lookup = cache.find(source);
+    while (lookup.status == PeakStatus::pending && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        lookup = cache.find(source);
+    }
+    return lookup;
+}
+
 std::int16_t expectedPeakValue(float sample)
 {
     return static_cast<std::int16_t>(std::lround(sample * 32767.0f));
@@ -413,43 +425,105 @@ TEST_CASE("peak cache builds in the background and reuses the file next time")
 {
     TemporaryDirectory directory("background");
     const std::filesystem::path source = testData / "sine.mp3";
-    const auto waitForPeaks = [&](PeakCache& cache)
-    {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        std::shared_ptr<const WaveformPeaks> peaks = cache.find(source);
-        while (!peaks && std::chrono::steady_clock::now() < deadline)
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            peaks = cache.find(source);
-        }
-        return peaks;
-    };
-
-    std::shared_ptr<const WaveformPeaks> built;
     {
         PeakCache cache(directory.path);
-        built = waitForPeaks(cache);
-        REQUIRE(built);
-        CHECK(cache.find(source) == built);
+        const PeakLookup built = waitUntilDone(cache, source);
+        REQUIRE(built.status == PeakStatus::ready);
+        REQUIRE(built.peaks);
+        CHECK(cache.find(source).peaks == built.peaks);
     }
 
+    // A build would not produce this value, so it proves the file was loaded.
     const std::filesystem::path peakFile = peakFilePath(directory.path, source);
-    REQUIRE(std::filesystem::exists(peakFile));
-    const std::filesystem::file_time_type written = std::filesystem::last_write_time(peakFile);
+    const std::optional<SourceStamp> stamp = stampSource(source);
+    REQUIRE(stamp.has_value());
+    std::optional<WaveformPeaks> marked = loadPeakFile(peakFile, *stamp);
+    REQUIRE(marked.has_value());
+    marked->levels.front().peaks.front() = {-12345, 12345};
+    REQUIRE(savePeakFile(peakFile, *stamp, *marked));
 
     PeakCache cache(directory.path);
-    std::shared_ptr<const WaveformPeaks> loaded = waitForPeaks(cache);
-    REQUIRE(loaded);
-    requireSamePeaks(*loaded, *built);
-    // libc++ keeps file times in __int128, which Catch can't print, so compare outside the macro.
-    const bool reused = std::filesystem::last_write_time(peakFile) == written;
-    CHECK(reused);
+    const PeakLookup loaded = waitUntilDone(cache, source);
+    REQUIRE(loaded.peaks);
+    requireSamePeaks(*loaded.peaks, *marked);
 }
 
-TEST_CASE("peak cache stops while a source is still queued")
+TEST_CASE("peak cache reports sources it can't read as failed")
+{
+    TemporaryDirectory directory("failed");
+    PeakCache cache(directory.path / "peaks");
+    const std::filesystem::path broken = directory.path / "broken.wav";
+    std::ofstream(broken) << "not audio";
+
+    const PeakLookup lookup = waitUntilDone(cache, broken);
+    CHECK(lookup.status == PeakStatus::failed);
+    CHECK_FALSE(lookup.peaks);
+}
+
+TEST_CASE("invalidating picks up a source that became available")
+{
+    TemporaryDirectory directory("available");
+    PeakCache cache(directory.path / "peaks");
+    const std::filesystem::path source = directory.path / "late.flac";
+    REQUIRE(waitUntilDone(cache, source).status == PeakStatus::failed);
+
+    std::filesystem::copy_file(testData / "sine_24bit.flac", source);
+    cache.invalidate(source);
+    CHECK(waitUntilDone(cache, source).status == PeakStatus::ready);
+}
+
+TEST_CASE("invalidating rebuilds an edited source even when its stamp is unchanged")
+{
+    TemporaryDirectory directory("edited");
+    PeakCache cache(directory.path / "peaks");
+    const std::filesystem::path source = directory.path / "take.wav";
+    writeFloatWav(source, 1, std::vector<float>(1000, 0.25f));
+    const std::filesystem::file_time_type modified = std::filesystem::last_write_time(source);
+    REQUIRE(waitUntilDone(cache, source).peaks);
+
+    writeFloatWav(source, 1, std::vector<float>(1000, 0.5f));
+    std::filesystem::last_write_time(source, modified);
+    cache.invalidate(source);
+    // The old waveform stays visible until the new one replaces it.
+    CHECK(cache.find(source).peaks);
+
+    const PeakLookup after = waitUntilDone(cache, source);
+    REQUIRE(after.status == PeakStatus::ready);
+    CHECK(after.peaks->peak(after.peaks->levels.front(), 0, 0).maximum == expectedPeakValue(0.5f));
+}
+
+#ifdef _WIN32
+TEST_CASE("an exception on the worker fails only its source")
+{
+    TemporaryDirectory directory("exception");
+    // Legal on NTFS, but a lone surrogate has no UTF-8 form, so naming the peak file throws.
+    const std::filesystem::path source = directory.path / L"\xD800.mp3";
+    std::filesystem::copy_file(testData / "sine.mp3", source);
+    REQUIRE_THROWS(peakFilePath(directory.path, source));
+
+    PeakCache cache(directory.path / "peaks");
+    CHECK(waitUntilDone(cache, source).status == PeakStatus::failed);
+    CHECK(waitUntilDone(cache, testData / "sine.mp3").status == PeakStatus::ready);
+}
+#endif
+
+TEST_CASE("peak cache stops while sources are still queued")
 {
     TemporaryDirectory directory("stop");
-    PeakCache cache(directory.path);
-    CHECK_FALSE(cache.find(testData / "missing.wav"));
-    CHECK_FALSE(cache.find(testData / "sine.mp3"));
+    const std::filesystem::path cacheDirectory = directory.path / "peaks";
+    std::vector<std::filesystem::path> sources;
+    for (int index = 0; index < 100; ++index)
+    {
+        sources.push_back(directory.path / (std::to_string(index) + ".mp3"));
+        std::filesystem::copy_file(testData / "sine.mp3", sources.back());
+    }
+    {
+        PeakCache cache(cacheDirectory);
+        for (const std::filesystem::path& source : sources)
+        {
+            cache.find(source);
+        }
+    }
+
+    CHECK_FALSE(std::filesystem::exists(peakFilePath(cacheDirectory, sources.back())));
 }
