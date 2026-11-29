@@ -1,14 +1,25 @@
 #include "support/test_plugin_host.hpp"
+#include "plugins/hosted_processor.hpp"
 #include "plugins/plugin_host.hpp"
 
 #include <chrono>
 #include <csignal>
+#include <cstddef>
+#include <filesystem>
+#include <fstream>
+#include <string_view>
 #include <thread>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#endif
 
 using namespace sessionflow;
 
 namespace
 {
+
+constexpr std::chrono::milliseconds s_heartbeatInterval{20};
 
 class TestProcessor final : public Processor
 {
@@ -37,6 +48,41 @@ class TestProcessor final : public Processor
     float m_gain = 1.0f;
 };
 
+[[noreturn]] void hang()
+{
+    while (true)
+    {
+        if (std::filesystem::exists(test::testHostHeartbeatFile))
+        {
+            std::ofstream(test::testHostHeartbeatFile, std::ios::app) << '.';
+        }
+        std::this_thread::sleep_for(s_heartbeatInterval);
+    }
+}
+
+int writeArguments(int argc, char** argv)
+{
+    std::ofstream file(argv[2]);
+    for (int index = 3; index < argc; ++index)
+    {
+        file << argv[index] << '\n';
+    }
+    return 0;
+}
+
+int runEngine(const std::filesystem::path& executable, const char* directory)
+{
+    std::filesystem::current_path(directory);
+    const HostDeadline deadline;
+    HostedProcessor processor(executable, deadline);
+    processor.setParameter(test::testHostHang, 1.0f);
+    processor.prepare({});
+    while (true)
+    {
+        std::this_thread::sleep_for(std::chrono::hours(1));
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -45,6 +91,14 @@ int main(int argc, char** argv)
     if (argc < 2)
     {
         return 64;
+    }
+    if (argc > 2 && std::string_view(argv[1]) == test::testHostWriteArguments)
+    {
+        return writeArguments(argc, argv);
+    }
+    if (argc > 2 && std::string_view(argv[1]) == test::testHostRunEngine)
+    {
+        return runEngine(argv[0], argv[2]);
     }
 
     TestProcessor processor;
@@ -60,10 +114,15 @@ int main(int argc, char** argv)
                                  std::raise(SIGSEGV);
                                  break;
                              case test::testHostHang:
-                                 while (true)
-                                 {
-                                     std::this_thread::sleep_for(std::chrono::hours(1));
-                                 }
+                                 hang();
+                             case test::testHostStall:
+                                 std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(value)));
+                                 break;
+                             case test::testHostCheckFile:
+#if !defined(_WIN32)
+                                 processor.setGain(fcntl(static_cast<int>(value), F_GETFD) != -1 ? 1.0f : 0.0f);
+#endif
+                                 break;
                              default:
                                  break;
                              }
