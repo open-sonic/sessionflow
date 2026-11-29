@@ -349,6 +349,22 @@ TEST_CASE("values that don't fit the format are not exported")
     CHECK_FALSE(serializeMidiFile({.tracks = {{.clip = {.position = huge, .length = huge}}}}));
 }
 
+TEST_CASE("a failed write reports failure and leaves no file behind")
+{
+    const std::filesystem::path directory =
+        std::filesystem::temp_directory_path() / ("sessionflow_midi_dir_" + std::to_string(std::random_device{}()));
+    const std::filesystem::path path = directory / "song.mid";
+
+    CHECK_FALSE(writeMidiFile(path, {}));
+
+    // A directory in the way makes the final rename fail.
+    std::filesystem::create_directories(path / "child");
+    CHECK_FALSE(writeMidiFile(path, {}));
+    CHECK(std::filesystem::is_directory(path));
+    CHECK_FALSE(std::filesystem::exists(directory / "song.mid.tmp"));
+    std::filesystem::remove_all(directory);
+}
+
 TEST_CASE("midi files are written to and read from disk")
 {
     const std::filesystem::path path = std::filesystem::temp_directory_path() /

@@ -43,7 +43,7 @@ std::optional<MidiFile> parseMidiFile(std::span<const std::uint8_t> bytes);
 // position, tempo, time signature or channel doesn't fit the format.
 std::optional<std::vector<std::uint8_t>> serializeMidiFile(const MidiFile& file);
 
-// Blocking file I/O, never on the audio thread.
+// Blocking file I/O, never on the audio thread. A failed write leaves an existing file as it was.
 std::optional<MidiFile> readMidiFile(const std::filesystem::path& path);
 bool writeMidiFile(const std::filesystem::path& path, const MidiFile& file);
 

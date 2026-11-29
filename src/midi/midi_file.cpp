@@ -10,6 +10,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <system_error>
 #include <utility>
 
 namespace sessionflow
@@ -672,9 +673,26 @@ bool writeMidiFile(const std::filesystem::path& path, const MidiFile& file)
     {
         return false;
     }
-    std::ofstream stream(path, std::ios::binary);
+    std::filesystem::path temporary = path;
+    temporary += ".tmp";
+    std::ofstream stream(temporary, std::ios::binary);
+    if (!stream)
+    {
+        return false;
+    }
     stream.write(reinterpret_cast<const char*>(bytes->data()), static_cast<std::streamsize>(bytes->size()));
-    return static_cast<bool>(stream);
+    stream.close();
+    std::error_code error;
+    if (!stream.fail())
+    {
+        std::filesystem::rename(temporary, path, error);
+        if (!error)
+        {
+            return true;
+        }
+    }
+    std::filesystem::remove(temporary, error);
+    return false;
 }
 
 } // namespace sessionflow
