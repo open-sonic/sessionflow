@@ -128,8 +128,8 @@ int runPluginHost(const std::string& connection, Processor& processor, const Hos
 #if !defined(_WIN32)
         exitWithEngine(shared.engineProcessId);
 #endif
-        IpcSignal request(hostRequestSignalName(connection), shared.request);
-        IpcSignal response(hostResponseSignalName(connection), shared.response);
+        IpcSignal request(IpcSignal::Mode::Open, hostRequestSignalName(connection), shared.request);
+        IpcSignal response(IpcSignal::Mode::Open, hostResponseSignalName(connection), shared.response);
 
         std::array<float*, hostMaxChannels> channels{};
         for (std::size_t channel = 0; channel < hostMaxChannels; ++channel)

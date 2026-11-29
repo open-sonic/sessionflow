@@ -34,8 +34,8 @@ struct HostedProcessor::Connection
 {
     explicit Connection(const std::string& name)
         : memory(SharedMemory::create(hostMemoryName(name), sizeof(HostSharedBlock))),
-          shared(*new (memory.data()) HostSharedBlock{}), request(hostRequestSignalName(name), shared.request),
-          response(hostResponseSignalName(name), shared.response)
+          shared(*new (memory.data()) HostSharedBlock{}), request(IpcSignal::Mode::Create, hostRequestSignalName(name), shared.request),
+          response(IpcSignal::Mode::Create, hostResponseSignalName(name), shared.response)
     {
         shared.engineProcessId = currentProcessId();
     }

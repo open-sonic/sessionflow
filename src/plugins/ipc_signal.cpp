@@ -3,6 +3,8 @@
 #include <system_error>
 
 #if defined(_WIN32)
+#include <array>
+#include <ratio>
 #include <windows.h>
 #elif defined(__APPLE__)
 #include <os/os_sync_wait_on_address.h>
@@ -23,26 +25,51 @@ using Clock = std::chrono::steady_clock;
 
 #if defined(_WIN32)
 
-DWORD toWaitMilliseconds(Clock::duration remaining)
+// A plain wait timeout is rounded to the system timer, 15.6 ms by default, which is longer than
+// most blocks. Windows before 10 1803 has no high resolution timers.
+HANDLE createTimer()
 {
-    // Round up: a zero wait would spin instead of sleeping.
-    const auto milliseconds = std::chrono::ceil<std::chrono::milliseconds>(remaining).count();
-    return milliseconds > 0 ? static_cast<DWORD>(milliseconds) : 0;
+    const HANDLE timer =
+        CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    return timer != nullptr ? timer : CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+}
+
+// Negative means relative, in units of 100 ns.
+LARGE_INTEGER toDueTime(Clock::duration remaining)
+{
+    using Ticks = std::chrono::duration<LONGLONG, std::ratio<1, 10'000'000>>;
+    LARGE_INTEGER due{};
+    due.QuadPart = -std::chrono::ceil<Ticks>(remaining).count();
+    return due;
 }
 
 #endif
 
 } // namespace
 
-IpcSignal::IpcSignal([[maybe_unused]] const std::string& name, std::atomic<std::uint32_t>& counter) : m_counter(counter)
+IpcSignal::IpcSignal([[maybe_unused]] Mode mode, [[maybe_unused]] const std::string& name,
+                     std::atomic<std::uint32_t>& counter)
+    : m_counter(counter)
 {
 #if defined(_WIN32)
     // Auto-reset: a wake that lands before the wait is not lost, and stale wakes are harmless
     // because the waiter checks the counter again.
-    m_event = CreateEventA(nullptr, FALSE, FALSE, name.c_str());
-    if (m_event == nullptr)
+    m_event = mode == Mode::Create ? CreateEventA(nullptr, FALSE, FALSE, name.c_str())
+                                   : OpenEventA(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, name.c_str());
+    DWORD error = GetLastError();
+    const bool taken = mode == Mode::Create && m_event != nullptr && error == ERROR_ALREADY_EXISTS;
+    if (m_event != nullptr && !taken)
     {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "ipc signal");
+        m_timer = createTimer();
+        error = GetLastError();
+    }
+    if (m_timer == nullptr)
+    {
+        if (m_event != nullptr)
+        {
+            CloseHandle(m_event);
+        }
+        throw std::system_error(static_cast<int>(error), std::system_category(), "ipc signal");
     }
 #endif
 }
@@ -50,6 +77,7 @@ IpcSignal::IpcSignal([[maybe_unused]] const std::string& name, std::atomic<std::
 IpcSignal::~IpcSignal()
 {
 #if defined(_WIN32)
+    CloseHandle(m_timer);
     CloseHandle(m_event);
 #endif
 }
@@ -82,7 +110,10 @@ std::uint32_t IpcSignal::waitWhile(std::uint32_t seen, std::chrono::nanoseconds 
             return seen;
         }
 #if defined(_WIN32)
-        WaitForSingleObject(m_event, toWaitMilliseconds(remaining));
+        const LARGE_INTEGER due = toDueTime(remaining);
+        SetWaitableTimer(m_timer, &due, 0, nullptr, nullptr, FALSE);
+        const std::array<HANDLE, 2> handles{m_event, m_timer};
+        WaitForMultipleObjects(static_cast<DWORD>(handles.size()), handles.data(), FALSE, INFINITE);
 #elif defined(__APPLE__)
         const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count();
         os_sync_wait_on_address_with_timeout(&m_counter, seen, sizeof(std::uint32_t), OS_SYNC_WAIT_ON_ADDRESS_SHARED,
