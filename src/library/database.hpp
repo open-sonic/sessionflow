@@ -52,7 +52,8 @@ class Statement
     sqlite3_stmt* m_statement = nullptr;
 };
 
-// Owns one SQLite connection. Blocking, so use it from worker threads, never the audio thread.
+// Owns one SQLite connection. Blocking, so never use it on the audio thread. Not thread-safe:
+// every thread opens its own connection. A locked file is waited for, for up to 5 seconds.
 class Database
 {
   public:
@@ -74,7 +75,8 @@ class Database
     // Returns nothing and keeps the message on error.
     std::optional<Statement> prepare(std::string_view sql);
 
-    // The message of the last failed call on this connection, including failed statement steps.
+    // The message of the last failed call, empty after a successful one. Failed statement steps
+    // show up here only after captureError().
     const std::string& lastError() const noexcept
     {
         return m_lastError;
@@ -84,10 +86,35 @@ class Database
     void captureError();
 
   private:
+    friend class Transaction;
     explicit Database(sqlite3* connection) noexcept;
 
     sqlite3* m_connection = nullptr;
     std::string m_lastError;
+};
+
+// Takes the write lock and rolls back on destruction unless committed. The database must stay
+// in place meanwhile.
+class Transaction
+{
+  public:
+    explicit Transaction(Database& database);
+    Transaction(const Transaction&) = delete;
+    Transaction& operator=(const Transaction&) = delete;
+    ~Transaction();
+
+    // False if the lock could not be taken, and after commit().
+    bool isOpen() const noexcept
+    {
+        return m_open;
+    }
+
+    // On failure the transaction stays open until it is destroyed or committed again.
+    bool commit();
+
+  private:
+    Database& m_database;
+    bool m_open = false;
 };
 
 } // namespace sessionflow
