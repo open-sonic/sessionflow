@@ -5,10 +5,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <random>
+#include <span>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -26,10 +29,58 @@ constexpr std::size_t readFrames = finestSamplesPerPeak * 256;
 
 constexpr std::array<char, 4> magic{'S', 'F', 'P', 'K'};
 constexpr std::uint32_t formatVersion = 1;
-constexpr std::uint32_t maxChannels = 64;
+// The most dr_wav reads.
+constexpr std::uint32_t maxChannels = 256;
+// Leaves room for the hash and extension below the 255 bytes file systems allow.
+constexpr std::size_t maxStemBytes = 128;
 
 static_assert(std::endian::native == std::endian::little, "peak files are written in native byte order");
 static_assert(sizeof(Peak) == 4);
+
+bool isValidFormat(std::size_t channelCount, double sampleRate)
+{
+    return channelCount > 0 && channelCount <= maxChannels && std::isfinite(sampleRate) && sampleRate > 0.0;
+}
+
+std::uint64_t dividedRoundingUp(std::uint64_t value, std::uint64_t divisor)
+{
+    return value / divisor + (value % divisor != 0 ? 1 : 0);
+}
+
+std::string toHex(std::uint64_t value)
+{
+    std::array<char, 17> hex{};
+    std::snprintf(hex.data(), hex.size(), "%016llx", static_cast<unsigned long long>(value));
+    return hex.data();
+}
+
+// Caches in other threads and processes may save the same peak file at the same time.
+std::filesystem::path uniqueTemporaryName()
+{
+    static const std::uint64_t process = []
+    {
+        std::random_device random;
+        return (std::uint64_t{random()} << 32) | random();
+    }();
+    static std::atomic<std::uint64_t> next = 0;
+    return toHex(process) + "-" + std::to_string(next.fetch_add(1)) + ".tmp";
+}
+
+std::u8string truncatedStem(const std::filesystem::path& source)
+{
+    std::u8string stem = source.stem().u8string();
+    if (stem.size() > maxStemBytes)
+    {
+        std::size_t end = maxStemBytes;
+        // Cut before a UTF-8 sequence, never inside it.
+        while (end > 0 && (stem[end] & 0xC0) == 0x80)
+        {
+            --end;
+        }
+        stem.resize(end);
+    }
+    return stem;
+}
 
 std::int16_t toPeakValue(float sample)
 {
@@ -99,7 +150,8 @@ const PeakLevel& WaveformPeaks::levelFor(double samplesPerPixel) const noexcept
             return *level;
         }
     }
-    return levels.front();
+    static const PeakLevel noLevel;
+    return levels.empty() ? noLevel : levels.front();
 }
 
 std::optional<WaveformPeaks> buildWaveformPeaks(const std::filesystem::path& source, std::stop_token stop)
@@ -113,12 +165,14 @@ std::optional<WaveformPeaks> buildWaveformPeaks(const std::filesystem::path& sou
     WaveformPeaks result;
     result.channelCount = reader->channelCount();
     result.sampleRate = reader->sampleRate();
+    if (!isValidFormat(result.channelCount, result.sampleRate))
+    {
+        return std::nullopt;
+    }
 
     PeakLevel finest;
+    // Not reserved from the header's frame count, since a damaged one asks for gigabytes.
     finest.samplesPerPeak = finestSamplesPerPeak;
-    const auto expectedPeaks =
-        (static_cast<std::size_t>(reader->frameCount()) + finestSamplesPerPeak - 1) / finestSamplesPerPeak;
-    finest.peaks.reserve(expectedPeaks * result.channelCount);
 
     AudioBuffer block(result.channelCount, readFrames);
     while (true)
@@ -133,7 +187,9 @@ std::optional<WaveformPeaks> buildWaveformPeaks(const std::filesystem::path& sou
             const std::size_t count = std::min(finestSamplesPerPeak, framesRead - start);
             for (std::size_t channel = 0; channel < result.channelCount; ++channel)
             {
-                const auto [lowest, highest] = std::ranges::minmax(block.view().channel(channel).subspan(start, count));
+                const std::span<float> samples = block.view().channel(channel).subspan(start, count);
+                std::ranges::replace_if(samples, [](float sample) { return std::isnan(sample); }, 0.0f);
+                const auto [lowest, highest] = std::ranges::minmax(samples);
                 finest.peaks.push_back({toPeakValue(lowest), toPeakValue(highest)});
             }
         }
@@ -145,6 +201,7 @@ std::optional<WaveformPeaks> buildWaveformPeaks(const std::filesystem::path& sou
         }
     }
     finest.peakCount = finest.peaks.size() / result.channelCount;
+    finest.peaks.shrink_to_fit();
 
     result.levels.push_back(std::move(finest));
     while (result.levels.size() < levelCount)
@@ -160,8 +217,7 @@ bool savePeakFile(const std::filesystem::path& peakFile, const SourceStamp& stam
     std::filesystem::create_directories(peakFile.parent_path(), error);
 
     // Written aside and renamed, so a crash never leaves a half-written file under the real name.
-    std::filesystem::path temporary = peakFile;
-    temporary += ".tmp";
+    const std::filesystem::path temporary = peakFile.parent_path() / uniqueTemporaryName();
     {
         std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
         file.write(magic.data(), static_cast<std::streamsize>(magic.size()));
@@ -179,9 +235,9 @@ bool savePeakFile(const std::filesystem::path& peakFile, const SourceStamp& stam
             file.write(reinterpret_cast<const char*>(level.peaks.data()),
                        static_cast<std::streamsize>(level.peaks.size() * sizeof(Peak)));
         }
-        if (!file.flush())
+        file.close();
+        if (!file)
         {
-            file.close();
             std::filesystem::remove(temporary, error);
             return false;
         }
@@ -214,18 +270,23 @@ std::optional<WaveformPeaks> loadPeakFile(const std::filesystem::path& peakFile,
     WaveformPeaks peaks;
     if (!readValue(file, fileMagic) || fileMagic != magic || !readValue(file, version) || version != formatVersion ||
         !readValue(file, fileStamp.size) || !readValue(file, fileStamp.modified) || fileStamp != stamp ||
-        !readValue(file, channels) || channels == 0 || channels > maxChannels || !readValue(file, peaks.sampleRate) ||
-        !readValue(file, peaks.frameCount) || !readValue(file, levels) || levels == 0)
+        !readValue(file, channels) || !readValue(file, peaks.sampleRate) ||
+        !isValidFormat(channels, peaks.sampleRate) || !readValue(file, peaks.frameCount) || peaks.frameCount < 0 ||
+        !readValue(file, levels) || levels != levelCount)
     {
         return std::nullopt;
     }
     peaks.channelCount = channels;
 
+    std::uint64_t expectedSamplesPerPeak = finestSamplesPerPeak;
+    std::uint64_t expectedPeakCount =
+        dividedRoundingUp(static_cast<std::uint64_t>(peaks.frameCount), finestSamplesPerPeak);
     for (std::uint32_t index = 0; index < levels; ++index)
     {
         std::uint32_t samplesPerPeak = 0;
         std::uint64_t peakCount = 0;
-        if (!readValue(file, samplesPerPeak) || samplesPerPeak == 0 || !readValue(file, peakCount))
+        if (!readValue(file, samplesPerPeak) || samplesPerPeak != expectedSamplesPerPeak ||
+            !readValue(file, peakCount) || peakCount != expectedPeakCount)
         {
             return std::nullopt;
         }
@@ -246,6 +307,12 @@ std::optional<WaveformPeaks> loadPeakFile(const std::filesystem::path& peakFile,
         {
             return std::nullopt;
         }
+        expectedSamplesPerPeak *= levelFactor;
+        expectedPeakCount = dividedRoundingUp(expectedPeakCount, levelFactor);
+    }
+    if (static_cast<std::uint64_t>(file.tellg()) != fileSize)
+    {
+        return std::nullopt;
     }
     return peaks;
 }
@@ -267,13 +334,8 @@ std::filesystem::path peakFilePath(const std::filesystem::path& cacheDirectory, 
         hash *= 0x100000001b3;
     }
 
-    std::array<char, 17> hex{};
-    std::snprintf(hex.data(), hex.size(), "%016llx", static_cast<unsigned long long>(hash));
-
-    std::filesystem::path name = source.stem();
-    name += "-";
-    name += hex.data();
-    name += ".peaks";
+    std::filesystem::path name = truncatedStem(source);
+    name += "-" + toHex(hash) + ".peaks";
     return cacheDirectory / name;
 }
 

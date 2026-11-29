@@ -50,14 +50,14 @@ struct WaveformPeaks
     }
 
     // The coarsest level that still has at least one peak per pixel. Zoomed in further than
-    // the finest level, draw from the samples instead.
+    // the finest level, draw from the samples instead. An empty level if there are no levels.
     const PeakLevel& levelFor(double samplesPerPixel) const noexcept;
 };
 
 inline constexpr std::size_t finestSamplesPerPeak = 256;
 
-// Decodes the whole file. Blocking, run it on a worker. Returns nothing for unreadable files
-// and when stopped.
+// Decodes the whole file. Blocking, run it on a worker. Returns nothing for unreadable files,
+// for formats a peak file can't hold and when stopped.
 std::optional<WaveformPeaks> buildWaveformPeaks(const std::filesystem::path& source, std::stop_token stop = {});
 
 // Size and modification time of a source. A peak file is only read back while both still match.
