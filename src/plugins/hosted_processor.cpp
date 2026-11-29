@@ -6,11 +6,14 @@
 #include "plugins/shared_memory.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <new>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace sessionflow
 {
@@ -18,12 +21,11 @@ namespace sessionflow
 namespace
 {
 
-using Clock = std::chrono::steady_clock;
+using Clock = HostDeadline::Clock;
 
 constexpr std::chrono::seconds s_prepareTimeout{2};
 constexpr std::chrono::seconds s_shutdownTimeout{1};
 constexpr std::chrono::milliseconds s_shutdownPollInterval{10};
-
 constexpr std::size_t s_connectionNameDigits = 16;
 
 // Random: a name built from the process id can belong to a crashed engine that had the same id.
@@ -60,15 +62,25 @@ struct HostedProcessor::Connection
     IpcSignal request;
     IpcSignal response;
     std::unique_ptr<ChildProcess> process;
-    double sampleRate = 48000.0;
+    ProcessSetup setup{};
 };
 
-HostedProcessor::HostedProcessor(const std::filesystem::path& hostExecutable)
+HostedProcessor::HostedProcessor(const std::filesystem::path& hostExecutable, const HostDeadline& deadline)
+    : m_deadline(deadline)
 {
     const std::string name = makeConnectionName();
     m_connection = std::make_unique<Connection>(name);
     m_connection->process = std::make_unique<ChildProcess>(hostExecutable, std::vector<std::string>{name});
-    m_watchdog = std::thread([this] { watchHost(); });
+    try
+    {
+        m_watchdog = std::thread([this] { watchHost(); });
+    }
+    catch (...)
+    {
+        m_connection->process->kill();
+        m_connection->process->waitForExit();
+        throw;
+    }
 }
 
 HostedProcessor::~HostedProcessor()
@@ -88,15 +100,24 @@ HostedProcessor::~HostedProcessor()
 
 void HostedProcessor::prepare(const ProcessSetup& setup)
 {
+    if (!std::isfinite(setup.sampleRate) || setup.sampleRate <= 0.0)
+    {
+        throw std::invalid_argument("hosted processor: sample rate must be positive");
+    }
+    if (setup.maxBlockSize > hostMaxBlockSize)
+    {
+        throw std::invalid_argument("hosted processor: block size is above the host's limit");
+    }
+
     Connection& connection = *m_connection;
-    connection.sampleRate = setup.sampleRate;
+    connection.setup = setup;
     if (state() == HostState::Crashed)
     {
         return;
     }
 
     // A block the host missed must finish before the request area can be reused.
-    if (!waitForResponse(s_prepareTimeout))
+    if (!waitForResponse(Clock::now() + s_prepareTimeout))
     {
         HostState running = HostState::Running;
         m_state.compare_exchange_strong(running, HostState::Unresponsive);
@@ -107,24 +128,27 @@ void HostedProcessor::prepare(const ProcessSetup& setup)
     connection.shared.setup = setup;
     connection.request.notify();
 
-    const bool answered = waitForResponse(s_prepareTimeout);
+    const bool answered = waitForResponse(Clock::now() + s_prepareTimeout);
     HostState from = answered ? HostState::Unresponsive : HostState::Running;
     m_state.compare_exchange_strong(from, answered ? HostState::Running : HostState::Unresponsive);
 }
-
-// The wait for the host process is the one deliberate blocking call on the audio thread: the
-// block can't be finished without the host's output. It is bounded by half a block.
-#if defined(__clang__)
-#pragma clang diagnostic push
-#if __has_warning("-Wfunction-effects")
-#pragma clang diagnostic ignored "-Wfunction-effects"
-#endif
-#endif
 
 void HostedProcessor::process(const ProcessBlock& block) noexcept SESSIONFLOW_NONBLOCKING
 {
     Connection& connection = *m_connection;
     HostSharedBlock& shared = connection.shared;
+
+    const std::size_t frames = block.audio.frameCount();
+    const std::size_t channels = block.audio.channelCount();
+    if (frames == 0)
+    {
+        return;
+    }
+    if (frames > connection.setup.maxBlockSize || channels > hostMaxChannels)
+    {
+        silence(block);
+        return;
+    }
 
     HostState current = m_state.load(std::memory_order_acquire);
     if (current == HostState::Crashed)
@@ -144,11 +168,9 @@ void HostedProcessor::process(const ProcessBlock& block) noexcept SESSIONFLOW_NO
         m_state.compare_exchange_strong(current, HostState::Running);
     }
 
-    const std::size_t frames = std::min(block.audio.frameCount(), hostMaxBlockSize);
-    const std::size_t channels = std::min(block.audio.channelCount(), hostMaxChannels);
     for (std::size_t channel = 0; channel < channels; ++channel)
     {
-        std::ranges::copy(block.audio.channel(channel).first(frames),
+        std::ranges::copy(block.audio.channel(channel),
                           shared.audio.begin() + static_cast<std::ptrdiff_t>(channel * hostMaxBlockSize));
     }
     const std::size_t midiCount = std::min(block.midi.size(), hostMaxMidiEvents);
@@ -159,10 +181,8 @@ void HostedProcessor::process(const ProcessBlock& block) noexcept SESSIONFLOW_NO
     shared.frameCount = static_cast<std::uint32_t>(frames);
     shared.channelCount = static_cast<std::uint32_t>(channels);
     shared.midiCount = static_cast<std::uint32_t>(midiCount);
-    connection.request.notify();
 
-    const auto timeout = std::chrono::duration<double>(static_cast<double>(frames) / connection.sampleRate / 2.0);
-    if (!waitForResponse(std::chrono::duration_cast<std::chrono::nanoseconds>(timeout)))
+    if (!exchangeBlock(frames))
     {
         HostState running = HostState::Running;
         m_state.compare_exchange_strong(running, HostState::Unresponsive);
@@ -170,12 +190,31 @@ void HostedProcessor::process(const ProcessBlock& block) noexcept SESSIONFLOW_NO
         return;
     }
 
-    block.audio.clear();
     for (std::size_t channel = 0; channel < channels; ++channel)
     {
         const auto source = shared.audio.begin() + static_cast<std::ptrdiff_t>(channel * hostMaxBlockSize);
         std::copy(source, source + static_cast<std::ptrdiff_t>(frames), block.audio.channel(channel).begin());
     }
+}
+
+// The wait for the host process is the one deliberate blocking call on the audio thread: the
+// block can't be finished without the host's output. It is bounded by half a block and by the
+// deadline of the callback.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#if __has_warning("-Wfunction-effects")
+#pragma clang diagnostic ignored "-Wfunction-effects"
+#endif
+#endif
+
+bool HostedProcessor::exchangeBlock(std::size_t frames) noexcept SESSIONFLOW_NONBLOCKING
+{
+    Connection& connection = *m_connection;
+    connection.request.notify();
+
+    const std::chrono::duration<double> share(static_cast<double>(frames) / connection.setup.sampleRate / 2.0);
+    return waitForResponse(
+        std::min(Clock::now() + std::chrono::duration_cast<Clock::duration>(share), m_deadline.get()));
 }
 
 #if defined(__clang__)
@@ -198,11 +237,10 @@ void HostedProcessor::watchHost() noexcept
     m_state.store(HostState::Crashed, std::memory_order_release);
 }
 
-bool HostedProcessor::waitForResponse(std::chrono::nanoseconds timeout) noexcept
+bool HostedProcessor::waitForResponse(Clock::time_point deadline) noexcept
 {
     Connection& connection = *m_connection;
     const std::uint32_t expected = connection.request.value();
-    const Clock::time_point deadline = Clock::now() + timeout;
 
     std::uint32_t seen = connection.response.value();
     while (seen != expected)

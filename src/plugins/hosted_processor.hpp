@@ -1,8 +1,11 @@
 #pragma once
 
 #include "engine/processor.hpp"
+#include "plugins/host_deadline.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -25,18 +28,23 @@ enum class HostState
 class HostedProcessor final : public Processor
 {
   public:
-    // Starts hostExecutable with the connection name as its only argument. Throws
+    // Starts hostExecutable with the connection name as its only argument. deadline is shared
+    // by all processors of an audio callback and must outlive this one. Throws
     // std::system_error when the process or the shared memory can't be set up.
-    explicit HostedProcessor(const std::filesystem::path& hostExecutable);
+    HostedProcessor(const std::filesystem::path& hostExecutable, const HostDeadline& deadline);
     ~HostedProcessor() override;
 
     HostedProcessor(const HostedProcessor&) = delete;
     HostedProcessor& operator=(const HostedProcessor&) = delete;
 
     // Waits for the host to prepare. Leaves the state Unresponsive when it doesn't answer in time.
+    // Never overlaps process(): both use the same request. Throws std::invalid_argument for a
+    // sample rate that isn't positive or a block size above hostMaxBlockSize.
     void prepare(const ProcessSetup& setup) override;
 
-    // Hands the block to the host and waits for it until half the block's duration has passed.
+    // Hands the block to the host and waits for it until half the block's duration has passed,
+    // or until the shared deadline when that is earlier. A block that is larger than prepared or
+    // has more than hostMaxChannels channels is silenced whole and never reaches the host.
     void process(const ProcessBlock& block) noexcept SESSIONFLOW_NONBLOCKING override;
 
     // Queues a parameter change for the next block. Call from one thread only. Returns false
@@ -49,9 +57,11 @@ class HostedProcessor final : public Processor
     struct Connection;
 
     void watchHost() noexcept;
-    bool waitForResponse(std::chrono::nanoseconds timeout) noexcept;
+    bool exchangeBlock(std::size_t frames) noexcept SESSIONFLOW_NONBLOCKING;
+    bool waitForResponse(HostDeadline::Clock::time_point deadline) noexcept;
     void silence(const ProcessBlock& block) noexcept SESSIONFLOW_NONBLOCKING;
 
+    const HostDeadline& m_deadline;
     std::unique_ptr<Connection> m_connection;
     std::atomic<HostState> m_state{HostState::Running};
     std::thread m_watchdog;

@@ -13,6 +13,7 @@ namespace
 
 constexpr ProcessSetup s_setup{.sampleRate = 48000.0, .maxBlockSize = 512};
 constexpr std::chrono::seconds s_crashDetectionLimit{5};
+const HostDeadline s_noDeadline;
 
 // Runs one block of constant 1.0 through processor and returns the output peak.
 float processOnes(HostedProcessor& processor, AudioBuffer& buffer)
@@ -26,7 +27,7 @@ float processOnes(HostedProcessor& processor, AudioBuffer& buffer)
 
 TEST_CASE("audio runs through the host process")
 {
-    HostedProcessor processor(SESSIONFLOW_TEST_PLUGIN_HOST);
+    HostedProcessor processor(SESSIONFLOW_TEST_PLUGIN_HOST, s_noDeadline);
     processor.prepare(s_setup);
     REQUIRE(processor.state() == HostState::Running);
 
@@ -39,8 +40,8 @@ TEST_CASE("audio runs through the host process")
 
 TEST_CASE("a crashing host silences its track and the others keep playing")
 {
-    HostedProcessor crashing(SESSIONFLOW_TEST_PLUGIN_HOST);
-    HostedProcessor healthy(SESSIONFLOW_TEST_PLUGIN_HOST);
+    HostedProcessor crashing(SESSIONFLOW_TEST_PLUGIN_HOST, s_noDeadline);
+    HostedProcessor healthy(SESSIONFLOW_TEST_PLUGIN_HOST, s_noDeadline);
     crashing.prepare(s_setup);
     healthy.prepare(s_setup);
 
@@ -67,7 +68,7 @@ TEST_CASE("a crashing host silences its track and the others keep playing")
 
 TEST_CASE("a hanging host misses its deadline without stalling later blocks")
 {
-    HostedProcessor processor(SESSIONFLOW_TEST_PLUGIN_HOST);
+    HostedProcessor processor(SESSIONFLOW_TEST_PLUGIN_HOST, s_noDeadline);
     processor.prepare(s_setup);
     AudioBuffer buffer(2, s_setup.maxBlockSize);
 
