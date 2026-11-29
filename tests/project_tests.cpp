@@ -99,3 +99,24 @@ TEST_CASE("an audio clip and a MIDI clip at the same position are different clip
 
     CHECK(audio != midi);
 }
+
+TEST_CASE("controller changes are part of a MIDI clip's value")
+{
+    const MidiClip plain{.length = ticksPerBeat};
+    const MidiClip modulated{.length = ticksPerBeat,
+                             .controlChanges = {ControlChange{.position = 0, .controller = 1, .value = 64}}};
+
+    const MidiClip same = modulated;
+
+    CHECK(plain != modulated);
+    CHECK(same == modulated);
+    CHECK(modulated.controlChanges[0].value == 64);
+}
+
+TEST_CASE("controller changes at the same position differ by their order")
+{
+    const ControlChange msb{.controller = 99, .value = 1};
+    const ControlChange lsb{.controller = 98, .value = 1};
+
+    CHECK(MidiClip{.controlChanges = {msb, lsb}} != MidiClip{.controlChanges = {lsb, msb}});
+}
