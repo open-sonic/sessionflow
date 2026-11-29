@@ -1,6 +1,9 @@
 #include "library/library_index.hpp"
 
+#include <chrono>
 #include <cstdint>
+#include <string>
+#include <thread>
 #include <utility>
 
 namespace sessionflow
@@ -9,12 +12,15 @@ namespace sessionflow
 namespace
 {
 
+// "SFLI", tells an index from other SQLite files.
+constexpr std::int64_t s_applicationId = 0x53464C49;
 constexpr std::int64_t s_schemaVersion = 1;
+constexpr int s_walAttempts = 100;
+constexpr std::chrono::milliseconds s_walRetryDelay{20};
 
 // The name index serves both the ORDER BY and LIMIT of a search, so a common word stops after
 // the first page of matches instead of sorting all of them.
 constexpr std::string_view s_schema = R"sql(
-BEGIN;
 CREATE TABLE entries (
     id INTEGER PRIMARY KEY,
     path TEXT NOT NULL UNIQUE,
@@ -30,8 +36,6 @@ CREATE TABLE tags (
     PRIMARY KEY (entry_id, tag)
 ) WITHOUT ROWID;
 CREATE INDEX tags_by_tag ON tags (tag);
-PRAGMA user_version = 1;
-COMMIT;
 )sql";
 
 constexpr std::string_view s_upsertEntry = R"sql(
@@ -110,6 +114,59 @@ std::vector<std::string> splitTags(const std::string& joined)
     return tags;
 }
 
+enum class FileContent
+{
+    Empty,
+    Index,
+    Other,
+};
+
+FileContent inspect(Database& database)
+{
+    const std::optional<std::int64_t> applicationId = database.queryInteger("PRAGMA application_id");
+    const std::optional<std::int64_t> version = database.queryInteger("PRAGMA user_version");
+    if (applicationId == s_applicationId && version && *version >= 1 && *version <= s_schemaVersion)
+    {
+        return FileContent::Index;
+    }
+    const bool isEmpty =
+        applicationId == 0 && version == 0 && database.queryInteger("SELECT COUNT(*) FROM sqlite_master") == 0;
+    return isEmpty ? FileContent::Empty : FileContent::Other;
+}
+
+bool createSchema(Database& database)
+{
+    Transaction transaction(database);
+    if (!transaction.isOpen())
+    {
+        return false;
+    }
+    // Another process may have created it while this one waited for the lock.
+    const FileContent content = inspect(database);
+    if (content != FileContent::Empty)
+    {
+        return content == FileContent::Index;
+    }
+    return database.execute(s_schema) &&
+           database.execute("PRAGMA application_id = " + std::to_string(s_applicationId)) &&
+           database.execute("PRAGMA user_version = " + std::to_string(s_schemaVersion)) && transaction.commit();
+}
+
+// Lets the browser search while a scan writes. SQLite doesn't wait for other connections when it
+// upgrades a lock here, so two that open a new file at once need a retry.
+bool enableWriteAheadLog(Database& database)
+{
+    for (int attempt = 0; attempt < s_walAttempts; ++attempt)
+    {
+        if (database.execute("PRAGMA journal_mode = WAL"))
+        {
+            return true;
+        }
+        std::this_thread::sleep_for(s_walRetryDelay);
+    }
+    return false;
+}
+
 } // namespace
 
 LibraryIndex::LibraryIndex(Database database) noexcept : m_database(std::move(database))
@@ -132,18 +189,16 @@ std::optional<LibraryIndex> LibraryIndex::fromDatabase(std::optional<Database> d
     {
         return std::nullopt;
     }
-    const std::optional<std::int64_t> version = database->queryInteger("PRAGMA user_version");
-    if (!version || *version > s_schemaVersion)
+    // Without a lock the file can change between two reads, so only createSchema() can tell that
+    // it is not an index.
+    if (inspect(*database) != FileContent::Index && !createSchema(*database))
     {
         return std::nullopt;
     }
-    if (*version == 0)
+    // A power loss may cost the last commits, which the next scan restores.
+    if (!enableWriteAheadLog(*database) || !database->execute("PRAGMA synchronous = NORMAL"))
     {
-        // Version 0 is also any other SQLite file. Only an empty one becomes an index.
-        if (database->queryInteger("SELECT COUNT(*) FROM sqlite_master") != 0 || !database->execute(s_schema))
-        {
-            return std::nullopt;
-        }
+        return std::nullopt;
     }
     return LibraryIndex(std::move(*database));
 }
@@ -153,7 +208,12 @@ bool LibraryIndex::put(std::span<const LibraryEntry> entries)
     std::optional<Statement> upsertEntry = m_database.prepare(s_upsertEntry);
     std::optional<Statement> deleteTags = m_database.prepare("DELETE FROM tags WHERE entry_id = ?");
     std::optional<Statement> insertTag = m_database.prepare("INSERT OR IGNORE INTO tags (entry_id, tag) VALUES (?, ?)");
-    if (!upsertEntry || !deleteTags || !insertTag || !m_database.execute("BEGIN"))
+    if (!upsertEntry || !deleteTags || !insertTag)
+    {
+        return false;
+    }
+    Transaction transaction(m_database);
+    if (!transaction.isOpen())
     {
         return false;
     }
@@ -161,7 +221,6 @@ bool LibraryIndex::put(std::span<const LibraryEntry> entries)
     const auto fail = [this]
     {
         m_database.captureError();
-        m_database.execute("ROLLBACK");
         return false;
     };
 
@@ -201,7 +260,7 @@ bool LibraryIndex::put(std::span<const LibraryEntry> entries)
             insertTag->reset();
         }
     }
-    return m_database.execute("COMMIT");
+    return transaction.commit();
 }
 
 bool LibraryIndex::remove(const std::filesystem::path& path)

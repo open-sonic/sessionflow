@@ -34,7 +34,8 @@ struct LibraryEntry
 };
 
 // The samples, plugins and presets the browser shows, stored in one SQLite file. Blocking, so
-// use it from worker threads and the UI, never the audio thread.
+// never use it on the audio thread. Not thread-safe: every thread opens the file itself, and
+// searches on one connection don't wait for puts on another.
 class LibraryIndex
 {
   public:
