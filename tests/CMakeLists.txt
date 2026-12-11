@@ -23,6 +23,7 @@ add_executable(sessionflow_tests
     midi_input_collector_tests.cpp
     peak_cache_tests.cpp
     plugin_folders_tests.cpp
+    project_snapshots_tests.cpp
     project_tests.cpp
     resampler_tests.cpp
     smoother_tests.cpp
