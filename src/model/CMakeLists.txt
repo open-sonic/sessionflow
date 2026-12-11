@@ -1,4 +1,5 @@
 add_library(sessionflow_model
+    history.cpp
     project.cpp
 )
 target_link_libraries(sessionflow_model
