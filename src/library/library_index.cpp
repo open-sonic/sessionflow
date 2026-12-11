@@ -1,5 +1,7 @@
 #include "library/library_index.hpp"
 
+#include "core/utf8_path.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -59,17 +61,6 @@ SELECT path, name, kind, duration_seconds, sample_rate,
     (SELECT group_concat(tag, char(31) ORDER BY tag) FROM tags WHERE entry_id = entries.id)
 FROM entries WHERE 1
 )sql";
-
-std::string toUtf8(const std::filesystem::path& path)
-{
-    const std::u8string utf8 = path.u8string();
-    return {reinterpret_cast<const char*>(utf8.data()), utf8.size()};
-}
-
-std::filesystem::path fromUtf8(const std::string& text)
-{
-    return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(text.data()), text.size()));
-}
 
 // A LIKE pattern that matches word anywhere, with LIKE's own wildcards taken literally.
 std::string containsPattern(std::string_view word)
