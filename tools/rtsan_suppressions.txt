@@ -1,0 +1,4 @@
+# HostedProcessor wakes its plugin host process and waits for the reply on a futex, bounded by
+# half a block. docs/architecture.md lists this as the one allowed blocking call on the audio
+# thread.
+call-stack-contains:sessionflow::HostedProcessor::exchangeBlock

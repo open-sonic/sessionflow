@@ -10,7 +10,7 @@ One directory and one CMake target per module. Every module starts with a small 
 |---|---|---|---|---|
 | `src/core` | `sessionflow_core` | shared | Audio buffer, MIDI event, sample and tick time, SPSC queue, smoother, real-time marker, spdlog | Shared primitives only |
 | `src/model` | `sessionflow_model` | Engine | Immutable `Project`, tracks, audio and MIDI clips, notes, controller changes, automation lanes and tempo map on immer | Full model, edit commands, undo, project file |
-| `src/engine` | `sessionflow_engine` | Engine | `Processor` contract, `AudioIo` device streams and device listing with RtAudio, `TimeMap`, `Transport` with loop, `Metronome` | Graph, mixer, recording, bounce |
+| `src/engine` | `sessionflow_engine` | Engine | `Processor` contract, `AudioIo` device streams and device listing with RtAudio, `TimeMap`, `Transport` with loop, `Metronome`, `ProjectSnapshots` handoff to the audio thread | Graph, mixer, recording, bounce |
 | `src/media` | `sessionflow_media` | Plugins | WAV, FLAC and MP3 decoding and streaming with dr_libs, resampling with r8brain, waveform peak cache | Warping |
 | `src/midi` | `sessionflow_midi` | Plugins | MIDI inputs with libremidi, hot-plugging, timestamped input queues, MIDI file import and export | MIDI input to the audio thread, recording, quantize |
 | `src/plugins` | `sessionflow_plugins` | Plugins | Default VST3 and CLAP folders per platform, `HostedProcessor` and the `runPluginHost()` loop over shared memory, no host executable yet | Host executable, VST3, CLAP, AU, scanner |
@@ -43,6 +43,7 @@ flowchart LR
 | `SampleCount` | `core/time.hpp` | Transport, processors, audio file offsets |
 | `TimeMap` | `engine/time_map.hpp` | Transport, metronome, clip players, automation, UI rulers |
 | `TransportSegment` | `engine/transport.hpp` | Everything that renders on the timeline |
+| `ProjectSnapshots` | `engine/project_snapshots.hpp` | Edit commands publish, the audio graph reads |
 | `TickCount`, `ticksPerBeat` | `core/time.hpp` | Model, transport, automation |
 
 Change a contract in its own PR and ask the areas that use it to review.
@@ -64,6 +65,7 @@ Mark audio-thread functions `SESSIONFLOW_NONBLOCKING` from `core/realtime.hpp`. 
 - New library: declare it in `cmake/Dependencies.cmake`, pinned to a tag or commit, and link it privately from the module that owns it.
 - New module: add `src/<name>` with its own target when the first issue needs it, and add a row above.
 - Tests go in `tests/`, one file per unit. DSP helpers are in `tests/support/signals.hpp`.
+- CI also runs the tests under RealtimeSanitizer with Clang 20 (`cmake --preset rtsan`, then the same for `--build` and `ctest`). Allowed blocking calls go in `tools/rtsan_suppressions.txt`.
 - Tests that need audio hardware carry the hidden tag `[.hardware]`, so CI skips them. Run them with `sessionflow_tests "[hardware]"`. `sessionflow_audio_check` in `tools/` plays a sine and reports late blocks, for example `--api WASAPI --buffer 64`.
 - Branch per Linear issue, named `<type>/sf-<number>-<short-slug>` with the Conventional Commits type, for example `feat/sf-9-rtaudio-device-io`. The issue ID links the PR in Linear.
 - PR title in Conventional Commits form, like the commits. Open it against `main` and keep CI green.

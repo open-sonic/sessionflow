@@ -38,6 +38,19 @@ jobs:
       - run: cmake --build --preset release
       - run: ctest --preset release
 
+  # Fails a test that allocates, frees, locks or makes a system call inside a function marked
+  # SESSIONFLOW_NONBLOCKING. Clang 20 is the first with RealtimeSanitizer.
+  rtsan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: >
+          sudo apt-get update && sudo apt-get install -y ninja-build clang-20 llvm-20
+          libasound2-dev libpulse-dev
+      - run: cmake --preset rtsan -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+      - run: cmake --build --preset rtsan
+      - run: ctest --preset rtsan
+
   format:
     runs-on: ubuntu-latest
     steps:

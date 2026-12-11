@@ -16,14 +16,36 @@
             "name": "release",
             "inherits": "base",
             "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+        },
+        {
+            "name": "rtsan",
+            "inherits": "base",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "CMAKE_C_COMPILER": "clang-20",
+                "CMAKE_CXX_COMPILER": "clang++-20",
+                "CMAKE_C_FLAGS": "-fsanitize=realtime",
+                "CMAKE_CXX_FLAGS": "-fsanitize=realtime",
+                "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=realtime",
+                "SDL_UNIX_CONSOLE_BUILD": "ON"
+            }
         }
     ],
     "buildPresets": [
         { "name": "debug", "configurePreset": "debug" },
-        { "name": "release", "configurePreset": "release" }
+        { "name": "release", "configurePreset": "release" },
+        { "name": "rtsan", "configurePreset": "rtsan", "targets": ["sessionflow_tests"] }
     ],
     "testPresets": [
         { "name": "debug", "configurePreset": "debug", "output": { "outputOnFailure": true } },
-        { "name": "release", "configurePreset": "release", "output": { "outputOnFailure": true } }
+        { "name": "release", "configurePreset": "release", "output": { "outputOnFailure": true } },
+        {
+            "name": "rtsan",
+            "configurePreset": "rtsan",
+            "output": { "outputOnFailure": true },
+            "environment": {
+                "RTSAN_OPTIONS": "halt_on_error=true:external_symbolizer_path=/usr/lib/llvm-20/bin/llvm-symbolizer:suppressions=${sourceDir}/tools/rtsan_suppressions.txt"
+            }
+        }
     ]
 }
