@@ -67,6 +67,14 @@ function(sessionflow_fetch_dependencies)
         SYSTEM
     )
 
+    # The release archive holds only the headers and CMake files, not the test data.
+    FetchContent_Declare(nlohmann_json
+        URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz
+        URL_HASH SHA256=42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        SYSTEM
+    )
+
     set(SDL_SHARED OFF)
     set(SDL_STATIC ON)
     set(SDL_TEST_LIBRARY OFF)
@@ -87,7 +95,7 @@ function(sessionflow_fetch_dependencies)
         SYSTEM
     )
 
-    FetchContent_MakeAvailable(spdlog immer rtaudio dr_libs r8brain libremidi sqlite3 SDL3 imgui)
+    FetchContent_MakeAvailable(spdlog immer rtaudio dr_libs r8brain libremidi sqlite3 nlohmann_json SDL3 imgui)
 
     add_library(immer INTERFACE)
     target_include_directories(immer SYSTEM INTERFACE ${immer_SOURCE_DIR})
