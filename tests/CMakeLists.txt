@@ -12,7 +12,9 @@ add_executable(sessionflow_tests
     audio_buffer_tests.cpp
     audio_file_tests.cpp
     audio_files_tests.cpp
+    audio_graph_tests.cpp
     audio_io_tests.cpp
+    autosave_tests.cpp
     database_tests.cpp
     device_block_tests.cpp
     device_listing_tests.cpp
@@ -26,10 +28,10 @@ add_executable(sessionflow_tests
     peak_cache_tests.cpp
     plugin_folders_tests.cpp
     project_file_tests.cpp
-    project_snapshots_tests.cpp
     project_tests.cpp
     resampler_tests.cpp
     smoother_tests.cpp
+    snapshot_handoff_tests.cpp
     spsc_queue_tests.cpp
     time_map_tests.cpp
     time_tests.cpp
@@ -58,6 +60,12 @@ add_executable(sessionflow_test_plugin_host support/test_plugin_host.cpp)
 target_include_directories(sessionflow_test_plugin_host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(sessionflow_test_plugin_host PRIVATE sessionflow_plugins sessionflow_warnings)
 add_dependencies(sessionflow_tests sessionflow_test_plugin_host)
+
+add_executable(sessionflow_test_autosave_writer support/autosave_writer.cpp)
+target_include_directories(sessionflow_test_autosave_writer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(sessionflow_test_autosave_writer PRIVATE sessionflow_model sessionflow_warnings)
+add_dependencies(sessionflow_tests sessionflow_test_autosave_writer)
 target_compile_definitions(sessionflow_tests PRIVATE
     SESSIONFLOW_TEST_PLUGIN_HOST="$<TARGET_FILE:sessionflow_test_plugin_host>"
+    SESSIONFLOW_TEST_AUTOSAVE_WRITER="$<TARGET_FILE:sessionflow_test_autosave_writer>"
 )
