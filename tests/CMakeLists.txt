@@ -21,6 +21,7 @@ add_executable(sessionflow_tests
     gain_tests.cpp
     history_tests.cpp
     hosted_processor_tests.cpp
+    level_meter_tests.cpp
     library_index_tests.cpp
     metronome_tests.cpp
     midi_file_tests.cpp
