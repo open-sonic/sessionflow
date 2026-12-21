@@ -37,10 +37,22 @@ const Track* findTrack(const Project& project, TrackId id)
 
 bool feeds(const Project& project, TrackId from, TrackId to)
 {
-    std::unordered_map<TrackId, const Track*> tracks;
+    std::unordered_map<TrackId, std::vector<TrackId>> destinations;
     for (const Track& track : project.tracks)
     {
-        tracks.emplace(track.id, &track);
+        std::vector<TrackId>& next = destinations[track.id];
+        if (track.mixer.output)
+        {
+            next.push_back(*track.mixer.output);
+        }
+        for (const Send& send : track.mixer.sends)
+        {
+            next.push_back(send.target);
+        }
+        if (track.mixer.sidechain)
+        {
+            destinations[*track.mixer.sidechain].push_back(track.id);
+        }
     }
 
     std::vector<TrackId> pending{from};
@@ -53,26 +65,17 @@ bool feeds(const Project& project, TrackId from, TrackId to)
         {
             return true;
         }
-        const auto track = tracks.find(current);
-        if (track == tracks.end())
+        const auto next = destinations.find(current);
+        if (next == destinations.end())
         {
             continue;
         }
-        const TrackMixer& mixer = track->second->mixer;
-        auto visit = [&](TrackId next)
+        for (const TrackId destination : next->second)
         {
-            if (visited.insert(next).second)
+            if (visited.insert(destination).second)
             {
-                pending.push_back(next);
+                pending.push_back(destination);
             }
-        };
-        if (mixer.output)
-        {
-            visit(*mixer.output);
-        }
-        for (const Send& send : mixer.sends)
-        {
-            visit(send.target);
         }
     }
     return false;
