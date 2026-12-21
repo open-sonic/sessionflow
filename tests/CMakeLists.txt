@@ -25,6 +25,7 @@ add_executable(sessionflow_tests
     metronome_tests.cpp
     midi_file_tests.cpp
     midi_input_collector_tests.cpp
+    mixer_tests.cpp
     peak_cache_tests.cpp
     plugin_folders_tests.cpp
     project_file_tests.cpp
