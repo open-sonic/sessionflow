@@ -15,6 +15,7 @@ add_executable(sessionflow_tests
     audio_graph_tests.cpp
     audio_io_tests.cpp
     autosave_tests.cpp
+    clip_streamer_tests.cpp
     database_tests.cpp
     device_block_tests.cpp
     device_listing_tests.cpp

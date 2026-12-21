@@ -2,6 +2,7 @@ add_library(sessionflow_engine
     audio_device.cpp
     audio_graph.cpp
     audio_io.cpp
+    clip_streamer.cpp
     device_block.cpp
     graph_renderer.cpp
     level_meter.cpp
@@ -12,5 +13,5 @@ add_library(sessionflow_engine
 )
 target_link_libraries(sessionflow_engine
     PUBLIC sessionflow_core sessionflow_model
-    PRIVATE rtaudio sessionflow_warnings
+    PRIVATE rtaudio sessionflow_media sessionflow_warnings
 )
