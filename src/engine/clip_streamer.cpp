@@ -1,5 +1,6 @@
 #include "engine/clip_streamer.hpp"
 
+#include "core/utf8_path.hpp"
 #include "engine/snapshot_handoff.hpp"
 #include "media/audio_file.hpp"
 
@@ -229,7 +230,7 @@ void ClipStreamer::update(const Project& project, const TimeMap& timeMap)
             {
                 continue;
             }
-            std::shared_ptr<FileStream> file = open(std::filesystem::path(audio->filePath));
+            std::shared_ptr<FileStream> file = open(fromUtf8(audio->filePath));
             if (file == nullptr)
             {
                 continue;

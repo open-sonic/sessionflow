@@ -1,5 +1,6 @@
 #include "engine/clip_streamer.hpp"
 
+#include "core/utf8_path.hpp"
 #include "support/temporary_directory.hpp"
 #include "support/wav_writer.hpp"
 
@@ -92,7 +93,7 @@ TEST_CASE("a clip plays its file at its position with its offset and gain")
     const TimeMap timeMap({}, s_sampleRate);
     const AudioClip clip{.position = ticksPerBeat,
                          .length = 2 * ticksPerBeat,
-                         .filePath = file.string(),
+                         .filePath = toUtf8(file),
                          .sourceOffset = 100,
                          .gain = 0.5f};
     ClipStreamer streamer(s_channels, s_setup, s_readAhead);
@@ -122,7 +123,7 @@ TEST_CASE("a clip longer than its file is silent past the file's end")
     const auto file = directory.path() / "short.wav";
     writeFloatWav(file, 1, std::vector<float>(1000, 0.25f));
     ClipStreamer streamer(s_channels, s_setup, s_readAhead);
-    streamer.update(trackWithClips({{.position = 0, .length = ticksPerBeat, .filePath = file.string()}}),
+    streamer.update(trackWithClips({{.position = 0, .length = ticksPerBeat, .filePath = toUtf8(file)}}),
                     TimeMap({}, s_sampleRate));
 
     const std::vector<Frame> frames = render(streamer, 0, 2000);
@@ -138,7 +139,7 @@ TEST_CASE("a stereo file keeps its channels")
     const auto file = directory.path() / "stereo.wav";
     writeFloatWav(file, 2, {0.25f, -0.5f, 0.25f, -0.5f});
     ClipStreamer streamer(s_channels, s_setup, s_readAhead);
-    streamer.update(trackWithClips({{.position = 0, .length = ticksPerBeat, .filePath = file.string()}}),
+    streamer.update(trackWithClips({{.position = 0, .length = ticksPerBeat, .filePath = toUtf8(file)}}),
                     TimeMap({}, s_sampleRate));
 
     const Frame frame = render(streamer, 0, 1).front();
@@ -147,12 +148,26 @@ TEST_CASE("a stereo file keeps its channels")
     CHECK(frame.right == -0.5f);
 }
 
+TEST_CASE("a file with a non-ascii name plays")
+{
+    TemporaryDirectory directory;
+    // Clip paths are UTF-8, which Windows would misread as its code page.
+    const auto file = directory.path() / std::filesystem::path(u8"K\u00e9ys \u266a.wav");
+    writeFloatWav(file, 1, std::vector<float>(1000, 0.25f));
+    ClipStreamer streamer(s_channels, s_setup, s_readAhead);
+    streamer.update(trackWithClips({{.position = 0, .length = ticksPerBeat, .filePath = toUtf8(file)}}),
+                    TimeMap({}, s_sampleRate));
+
+    CHECK(streamer.unplayableFiles().empty());
+    CHECK(render(streamer, 0, 1).front().left == 0.25f);
+}
+
 TEST_CASE("overlapping clips on a track add up")
 {
     TemporaryDirectory directory;
     const auto file = directory.path() / "constant.wav";
     writeFloatWav(file, 1, std::vector<float>(1000, 0.25f));
-    const AudioClip clip{.position = 0, .length = ticksPerBeat, .filePath = file.string()};
+    const AudioClip clip{.position = 0, .length = ticksPerBeat, .filePath = toUtf8(file)};
     ClipStreamer streamer(s_channels, s_setup, s_readAhead);
     streamer.update(trackWithClips({clip, clip}), TimeMap({}, s_sampleRate));
 
@@ -165,7 +180,7 @@ TEST_CASE("a loop wrap finds the loop start already loaded")
     const auto file = directory.path() / "long.wav";
     writeFloatWav(file, 1, rampSamples(200000));
     ClipStreamer streamer(s_channels, s_setup, s_readAhead);
-    streamer.update(trackWithClips({{.position = 0, .length = 8 * ticksPerBeat, .filePath = file.string()}}),
+    streamer.update(trackWithClips({{.position = 0, .length = 8 * ticksPerBeat, .filePath = toUtf8(file)}}),
                     TimeMap({}, s_sampleRate));
     // Far apart, so the playhead's window can't hold the loop start.
     constexpr SampleCount loopStart = 1000;
@@ -191,8 +206,8 @@ TEST_CASE("files that can't play are reported and leave their track without a pl
     const auto missing = directory.path() / "missing.wav";
     ClipStreamer streamer(s_channels, s_setup, s_readAhead);
 
-    streamer.update(trackWithClips({{.position = 0, .length = ticksPerBeat, .filePath = otherRate.string()},
-                                    {.position = 0, .length = ticksPerBeat, .filePath = missing.string()}}),
+    streamer.update(trackWithClips({{.position = 0, .length = ticksPerBeat, .filePath = toUtf8(otherRate)},
+                                    {.position = 0, .length = ticksPerBeat, .filePath = toUtf8(missing)}}),
                     TimeMap({}, s_sampleRate));
 
     CHECK(streamer.unplayableFiles() == std::vector<std::filesystem::path>{otherRate, missing});
@@ -206,10 +221,10 @@ TEST_CASE("a track keeps its player when its clips change")
     writeFloatWav(file, 1, std::vector<float>(1000, 0.25f));
     ClipStreamer streamer(s_channels, s_setup, s_readAhead);
     const TimeMap timeMap({}, s_sampleRate);
-    streamer.update(trackWithClips({{.position = 0, .length = ticksPerBeat, .filePath = file.string()}}), timeMap);
+    streamer.update(trackWithClips({{.position = 0, .length = ticksPerBeat, .filePath = toUtf8(file)}}), timeMap);
     const std::shared_ptr<Processor> player = streamer.sources().begin()->second;
 
-    streamer.update(trackWithClips({{.position = 0, .length = ticksPerBeat, .filePath = file.string(), .gain = 2.0f}}),
+    streamer.update(trackWithClips({{.position = 0, .length = ticksPerBeat, .filePath = toUtf8(file), .gain = 2.0f}}),
                     timeMap);
 
     CHECK(streamer.sources().begin()->second == player);
@@ -229,7 +244,7 @@ TEST_CASE("a hundred clips stream in real time without underruns", "[.realtime]"
         const auto file = directory.path() / ("clip" + std::to_string(clip) + ".wav");
         writeFloatWav(file, 2, std::vector<float>(2 * fileFrames, 0.001f));
         track.clips = std::move(track.clips)
-                          .push_back(AudioClip{.position = 0, .length = 6 * ticksPerBeat, .filePath = file.string()});
+                          .push_back(AudioClip{.position = 0, .length = 6 * ticksPerBeat, .filePath = toUtf8(file)});
     }
     ClipStreamer streamer(s_channels, s_setup, 48000);
     streamer.update(addTrack({}, track), TimeMap({}, s_sampleRate));
