@@ -172,6 +172,7 @@ std::optional<AudioGraph> Mixer::update(const Project& project, const TrackSourc
             .id = track.id,
             .output = track.mixer.output,
             .source = source == sources.end() ? nullptr : source->second.get(),
+            .sourceLatency = source == sources.end() ? 0 : source->second->latency(),
             .sends = {},
         });
         for (const Send& send : track.mixer.sends)

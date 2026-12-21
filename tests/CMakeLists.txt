@@ -16,6 +16,7 @@ add_executable(sessionflow_tests
     audio_io_tests.cpp
     autosave_tests.cpp
     database_tests.cpp
+    delay_compensation_tests.cpp
     device_block_tests.cpp
     device_listing_tests.cpp
     gain_tests.cpp
