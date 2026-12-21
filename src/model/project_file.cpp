@@ -122,7 +122,7 @@ Json trackToJson(const Track& track, const std::filesystem::path& projectDirecto
         Json points = Json::array();
         for (const AutomationPoint& point : lane.points)
         {
-            points.push_back({{"position", point.position}, {"value", point.value}});
+            points.push_back({{"position", point.position}, {"value", point.value}, {"curve", point.curve}});
         }
         automation.push_back({{"parameter", lane.parameterId}, {"points", std::move(points)}});
     }
@@ -359,14 +359,20 @@ Clip clipFromJson(const Field& clip, const std::filesystem::path& projectDirecto
 
 AutomationLane automationLaneFromJson(const Field& lane)
 {
-    AutomationLane result{.parameterId = lane["parameter"].text()};
-    for (const Field& point : lane["points"].elements())
+    const std::vector<Field> pointFields = lane["points"].elements();
+    std::vector<AutomationPoint> points;
+    points.reserve(pointFields.size());
+    for (const Field& point : pointFields)
     {
-        result.points =
-            std::move(result.points)
-                .push_back({.position = position(point["position"]), .value = point["value"].number(0.0, 1.0)});
+        points.push_back({
+            .position = position(point["position"]),
+            .value = point["value"].number(0.0, 1.0),
+            .curve = point["curve"].number(-1.0, 1.0),
+        });
     }
-    return result;
+    requireSorted(pointFields, points, [](const AutomationPoint& point) { return point.position; });
+    return {.parameterId = lane["parameter"].text(),
+            .points = immer::flex_vector<AutomationPoint>(points.begin(), points.end())};
 }
 
 TrackId trackId(const Field& field)
