@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/audio_graph.hpp"
+#include "engine/level_meter.hpp"
 #include "engine/processor.hpp"
 #include "model/project.hpp"
 
@@ -39,6 +40,11 @@ class Mixer
     // sources changed since the last call, nothing otherwise. Throws std::invalid_argument
     // when outputs and sends form a loop, and changes nothing then.
     std::optional<AudioGraph> update(const Project& project, const TrackSources& sources);
+
+    // Control thread. Levels after volume and pan, for any thread to read. Null for a track
+    // the last update() didn't have. A track keeps its meter across updates.
+    std::shared_ptr<LevelMeter> trackMeter(TrackId track) const;
+    std::shared_ptr<LevelMeter> mainMeter() const;
 
   private:
     class Strip;

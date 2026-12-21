@@ -1,6 +1,7 @@
 #include "engine/mixer.hpp"
 
 #include "core/smoother.hpp"
+#include "engine/level_meter.hpp"
 
 #include <array>
 #include <atomic>
@@ -91,9 +92,19 @@ std::unordered_set<TrackId> audibleTracks(const Project& project)
 } // namespace
 
 // Scales each channel by a ramped gain. Track faders, sends and the main bus all use it.
+// Faders and the main bus also meter what they put out.
 class Mixer::Strip final : public Processor
 {
   public:
+    explicit Strip(std::shared_ptr<LevelMeter> meter = nullptr) : m_meter(std::move(meter))
+    {
+    }
+
+    const std::shared_ptr<LevelMeter>& meter() const noexcept
+    {
+        return m_meter;
+    }
+
     // Any thread. Channels past the second take the left gain.
     void setGains(Gains gains) noexcept
     {
@@ -107,6 +118,10 @@ class Mixer::Strip final : public Processor
         {
             m_gains[side].prepare(setup.sampleRate, s_rampSeconds);
             m_gains[side].snapTo(m_targets[side].load(std::memory_order_relaxed));
+        }
+        if (m_meter != nullptr)
+        {
+            m_meter->prepare(setup.sampleRate);
         }
     }
 
@@ -126,15 +141,21 @@ class Mixer::Strip final : public Processor
                 audio.channel(channel)[frame] *= channel == 1 ? right : left;
             }
         }
+        if (m_meter != nullptr)
+        {
+            m_meter->process(audio);
+        }
     }
 
   private:
+    std::shared_ptr<LevelMeter> m_meter;
     std::array<std::atomic<float>, 2> m_targets{};
     std::array<LinearSmoother, 2> m_gains{};
 };
 
 Mixer::Mixer(std::size_t channelCount, const ProcessSetup& setup)
-    : m_channelCount(channelCount), m_setup(setup), m_main(std::make_shared<Strip>())
+    : m_channelCount(channelCount), m_setup(setup),
+      m_main(std::make_shared<Strip>(std::make_shared<LevelMeter>(channelCount)))
 {
 }
 
@@ -189,24 +210,24 @@ std::optional<AudioGraph> Mixer::update(const Project& project, const TrackSourc
     std::unordered_map<TrackId, std::shared_ptr<Strip>> faders;
     std::map<SendKey, std::shared_ptr<Strip>> sends;
     std::vector<Strip*> added;
-    const auto keep = [&added](auto& from, const auto& key)
+    const auto keep = [this, &added](auto& from, const auto& key, bool isMetered)
     {
         const auto existing = from.find(key);
         if (existing != from.end())
         {
             return existing->second;
         }
-        auto strip = std::make_shared<Strip>();
+        auto strip = std::make_shared<Strip>(isMetered ? std::make_shared<LevelMeter>(m_channelCount) : nullptr);
         added.push_back(strip.get());
         return strip;
     };
     for (const Track& track : project.tracks)
     {
-        faders.emplace(track.id, keep(m_faders, track.id));
+        faders.emplace(track.id, keep(m_faders, track.id, true));
         for (const Send& send : track.mixer.sends)
         {
             const SendKey key{track.id, send.target};
-            sends.emplace(key, keep(m_sends, key));
+            sends.emplace(key, keep(m_sends, key, false));
         }
     }
     if (!m_hasGraph)
@@ -226,6 +247,17 @@ std::optional<AudioGraph> Mixer::update(const Project& project, const TrackSourc
     m_routing = std::move(routing);
     m_hasGraph = true;
     return graph;
+}
+
+std::shared_ptr<LevelMeter> Mixer::trackMeter(TrackId track) const
+{
+    const auto fader = m_faders.find(track);
+    return fader == m_faders.end() ? nullptr : fader->second->meter();
+}
+
+std::shared_ptr<LevelMeter> Mixer::mainMeter() const
+{
+    return m_main->meter();
 }
 
 void Mixer::applyLevels(const Project& project)

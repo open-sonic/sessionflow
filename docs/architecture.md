@@ -10,7 +10,7 @@ One directory and one CMake target per module. Every module starts with a small 
 |---|---|---|---|---|
 | `src/core` | `sessionflow_core` | shared | Audio buffer, MIDI event, sample and tick time, SPSC queue, smoother, real-time marker, spdlog | Shared primitives only |
 | `src/model` | `sessionflow_model` | Engine | Immutable `Project`, tracks with ids and mixer settings, audio and MIDI clips, notes, controller changes, automation lanes and tempo map on immer, undo `History` with gesture merging, JSON project file with nlohmann/json, autosave and crash recovery, relinking and collecting audio files | Full model, edit commands |
-| `src/engine` | `sessionflow_engine` | Engine | `Processor` contract, `AudioIo` device streams and device listing with RtAudio, `TimeMap`, `Transport` with loop, `Metronome`, `SnapshotHandoff` of versions to the audio thread, `AudioGraph` rendered in parallel by `GraphRenderer`, `Mixer` with volume, pan, mute, solo, sends, group tracks and main bus | Recording, bounce, metering, automation |
+| `src/engine` | `sessionflow_engine` | Engine | `Processor` contract, `AudioIo` device streams and device listing with RtAudio, `TimeMap`, `Transport` with loop, `Metronome`, `SnapshotHandoff` of versions to the audio thread, `AudioGraph` rendered in parallel by `GraphRenderer`, `Mixer` with volume, pan, mute, solo, sends, group tracks and main bus, `LevelMeter` peak, RMS and clip per track and main bus | Recording, bounce, automation |
 | `src/media` | `sessionflow_media` | Plugins | WAV, FLAC and MP3 decoding and streaming with dr_libs, resampling with r8brain, waveform peak cache | Warping |
 | `src/midi` | `sessionflow_midi` | Plugins | MIDI inputs with libremidi, hot-plugging, timestamped input queues, MIDI file import and export | MIDI input to the audio thread, recording, quantize |
 | `src/plugins` | `sessionflow_plugins` | Plugins | Default VST3 and CLAP folders per platform, `HostedProcessor` and the `runPluginHost()` loop over shared memory, no host executable yet | Host executable, VST3, CLAP, AU, scanner |
@@ -37,7 +37,7 @@ flowchart LR
 | `Processor` | `engine/processor.hpp` | Plugin host nodes, built-in devices, clip players, mixer stages |
 | `AudioBufferView`, `AudioBuffer` | `core/audio_buffer.hpp` | Everything that touches audio |
 | `MidiEvent` | `core/midi_event.hpp` | MIDI input, MIDI clips, instruments |
-| `SpscQueue` | `core/spsc_queue.hpp` | MIDI input, meters, snapshot handoff, recording |
+| `SpscQueue` | `core/spsc_queue.hpp` | MIDI input, snapshot handoff, recording |
 | `LinearSmoother` | `core/smoother.hpp` | Mixer, built-in devices |
 | `AudioCallback` | `engine/audio_callback.hpp` | The engine graph root, `tools/audio_check` |
 | `SampleCount` | `core/time.hpp` | Transport, processors, audio file offsets |
