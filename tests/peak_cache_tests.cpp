@@ -1,6 +1,7 @@
 #include "media/peak_cache.hpp"
 
 #include "media/audio_file.hpp"
+#include "support/wav_writer.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -19,6 +20,7 @@
 #include <vector>
 
 using namespace sessionflow;
+using sessionflow::test::writeFloatWav;
 
 namespace
 {
@@ -48,33 +50,6 @@ struct TemporaryDirectory
         return std::to_string(random()) + "_" + std::to_string(random());
     }
 };
-
-template <typename T> void append(std::string& bytes, T value)
-{
-    bytes.append(reinterpret_cast<const char*>(&value), sizeof(T));
-}
-
-void writeFloatWav(const std::filesystem::path& path, std::uint16_t channels, const std::vector<float>& interleaved)
-{
-    const auto dataSize = static_cast<std::uint32_t>(interleaved.size() * sizeof(float));
-    std::string bytes = "RIFF";
-    append(bytes, std::uint32_t{36} + dataSize);
-    bytes += "WAVEfmt ";
-    append(bytes, std::uint32_t{16});
-    append(bytes, std::uint16_t{3});
-    append(bytes, channels);
-    append(bytes, std::uint32_t{48000});
-    append(bytes, std::uint32_t{48000} * channels * 4);
-    append(bytes, static_cast<std::uint16_t>(channels * 4));
-    append(bytes, std::uint16_t{32});
-    bytes += "data";
-    append(bytes, dataSize);
-    for (const float sample : interleaved)
-    {
-        append(bytes, sample);
-    }
-    std::ofstream(path, std::ios::binary).write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-}
 
 PeakLookup waitUntilDone(PeakCache& cache, const std::filesystem::path& source)
 {
