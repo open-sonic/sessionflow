@@ -51,8 +51,8 @@ TEST_CASE("added tracks get ids no other track has")
 {
     Project project = addTrack({}, {.id = 7, .name = "A"});
     project = addTrack(project, {.name = "B"});
-    Track removed = project.tracks[0];
-    project.tracks = project.tracks.erase(0);
+    const Track removed = project.tracks[0];
+    project.tracks = {project.tracks[1]};
     project = addTrack(project, {.id = 2, .name = "C"});
 
     REQUIRE(project.tracks.size() == 2);
