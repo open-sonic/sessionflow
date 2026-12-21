@@ -1,6 +1,7 @@
-#include "engine/project_snapshots.hpp"
+#include "engine/snapshot_handoff.hpp"
 
 #include "core/realtime.hpp"
+#include "model/project.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -12,6 +13,7 @@
 #include <thread>
 
 using namespace sessionflow;
+using ProjectSnapshots = SnapshotHandoff<const Project>;
 
 namespace
 {

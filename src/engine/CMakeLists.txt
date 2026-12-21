@@ -3,7 +3,6 @@ add_library(sessionflow_engine
     audio_io.cpp
     device_block.cpp
     metronome.cpp
-    project_snapshots.cpp
     time_map.cpp
     transport.cpp
 )
