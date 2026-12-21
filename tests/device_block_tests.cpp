@@ -16,6 +16,14 @@ namespace
 class PassThrough final : public AudioCallback
 {
   public:
+    // Reserved, so recording a block never allocates inside process(). RealtimeSanitizer
+    // rejects that, because the renderer calls process() as nonblocking.
+    PassThrough()
+    {
+        blockSizes.reserve(s_maxBlocks);
+        inputChannelCounts.reserve(s_maxBlocks);
+    }
+
     void prepare(const ProcessSetup&) override
     {
     }
@@ -43,6 +51,8 @@ class PassThrough final : public AudioCallback
     bool wasSilent = true;
 
   private:
+    static constexpr std::size_t s_maxBlocks = 64;
+
     std::size_t m_framesSeen = 0;
 };
 

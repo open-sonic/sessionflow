@@ -17,6 +17,7 @@ add_executable(sessionflow_tests
     device_block_tests.cpp
     device_listing_tests.cpp
     gain_tests.cpp
+    history_tests.cpp
     hosted_processor_tests.cpp
     library_index_tests.cpp
     metronome_tests.cpp
@@ -25,6 +26,7 @@ add_executable(sessionflow_tests
     peak_cache_tests.cpp
     plugin_folders_tests.cpp
     project_file_tests.cpp
+    project_snapshots_tests.cpp
     project_tests.cpp
     resampler_tests.cpp
     smoother_tests.cpp
