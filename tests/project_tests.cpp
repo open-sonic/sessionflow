@@ -47,6 +47,37 @@ TEST_CASE("adding a track returns a new project and keeps the old one")
     CHECK(withDrums.tracks[0].name == "Drums");
 }
 
+TEST_CASE("added tracks get ids no other track has")
+{
+    Project project = addTrack({}, {.id = 7, .name = "A"});
+    project = addTrack(project, {.name = "B"});
+    Track removed = project.tracks[0];
+    project.tracks = project.tracks.erase(0);
+    project = addTrack(project, {.id = 2, .name = "C"});
+
+    REQUIRE(project.tracks.size() == 2);
+    CHECK(removed.id == 1);
+    CHECK(project.tracks[0].id == 2);
+    CHECK(project.tracks[1].id == 3);
+    CHECK(findTrack(project, 3)->name == "C");
+    CHECK(findTrack(project, 1) == nullptr);
+}
+
+TEST_CASE("feeds follows outputs and sends to every track a signal reaches")
+{
+    Project project = addTrack({}, {.name = "Group"});
+    project = addTrack(project, {.name = "Return", .mixer = {.output = 1}});
+    project = addTrack(project, {.name = "Kick", .mixer = {.sends = {Send{.target = 2}}}});
+    project = addTrack(project, {.name = "Other"});
+
+    CHECK(feeds(project, 3, 2));
+    CHECK(feeds(project, 3, 1));
+    CHECK(feeds(project, 3, 3));
+    CHECK_FALSE(feeds(project, 1, 3));
+    CHECK_FALSE(feeds(project, 3, 4));
+    CHECK_FALSE(feeds(project, 4, 1));
+}
+
 TEST_CASE("projects compare by value")
 {
     const Project first = addTrack({}, {.name = "Bass"});

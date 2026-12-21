@@ -5,6 +5,7 @@
 #include <immer/flex_vector.hpp>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <variant>
 
@@ -104,11 +105,45 @@ struct TempoMap
     bool operator==(const TempoMap&) const = default;
 };
 
+using TrackId = std::uint64_t;
+
+// Linear gain of about +6 dB, the highest volume and send level.
+constexpr float maxVolume = 2.0f;
+
+// Feeds a track's signal into another track, usually a return track with shared effects.
+struct Send
+{
+    TrackId target = 0;
+    float level = 1.0f; // linear, 0 to maxVolume
+    // Taps the signal before the track's volume and pan, so only the send level decides how
+    // much reaches the target.
+    bool isPreFader = false;
+
+    bool operator==(const Send&) const = default;
+};
+
+struct TrackMixer
+{
+    float volume = 1.0f; // linear, 0 to maxVolume
+    float pan = 0.0f;    // -1 left to 1 right
+    bool isMuted = false;
+    bool isSoloed = false;
+    // The group track this track plays into. Empty for the main bus.
+    std::optional<TrackId> output{};
+    immer::flex_vector<Send> sends{}; // at most one per target
+
+    bool operator==(const TrackMixer&) const = default;
+};
+
+// Audio, MIDI, group and return tracks are all this one type. A group track is one other
+// tracks play into, a return track one that sends feed.
 struct Track
 {
+    TrackId id = 0; // unique in the project, set by addTrack()
     std::string name{};
     immer::flex_vector<Clip> clips{};
     immer::flex_vector<AutomationLane> automation{};
+    TrackMixer mixer{};
 
     bool operator==(const Track&) const = default;
 };
@@ -117,10 +152,19 @@ struct Project
 {
     immer::flex_vector<Track> tracks{};
     TempoMap tempoMap{};
+    float mainVolume = 1.0f; // linear, 0 to maxVolume
 
     bool operator==(const Project&) const = default;
 };
 
+// Appends track with a new id, one above the highest in use.
 Project addTrack(const Project& project, Track track);
+
+// Null when no track has id.
+const Track* findTrack(const Project& project, TrackId id);
+
+// Whether the audio of track from reaches track to through outputs and sends, or from is to.
+// Routing to into from would then make a loop.
+bool feeds(const Project& project, TrackId from, TrackId to);
 
 } // namespace sessionflow

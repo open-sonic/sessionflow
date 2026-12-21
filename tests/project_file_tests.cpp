@@ -26,8 +26,8 @@ std::string audioPath(const std::string& relative)
     return toUtf8((s_projectDirectory / fromUtf8(relative)).lexically_normal());
 }
 
-// One of every model type, with values that don't survive a sloppy round trip: a float gain
-// that isn't a short decimal, positions at the format's limit and non-ASCII names.
+// One of every model type, with values that don't survive a sloppy round trip: float gains
+// that aren't short decimals, positions at the format's limit and non-ASCII names.
 Project makeSong()
 {
     const AudioClip drums{.position = 0,
@@ -53,28 +53,62 @@ Project makeSong()
                                            AutomationPoint{.position = ticksPerBeat, .value = 1.0 / 3.0}}};
 
     Project project{
-        .tempoMap = {
-            .tempos = {TempoEvent{.position = 0, .bpm = 137.3}, TempoEvent{.position = 32 * ticksPerBeat, .bpm = 90.0}},
-            .timeSignatures = {TimeSignatureEvent{.position = 0, .numerator = 7, .denominator = 8},
-                               TimeSignatureEvent{.position = 14 * ticksPerBeat, .numerator = 4, .denominator = 4}}}};
-    project = addTrack(project, {.name = "Drums", .clips = {drums, snare}});
-    project = addTrack(project, {.name = "Kéys ♪", .clips = {chords}, .automation = {volume}});
+        .tempoMap = {.tempos = {TempoEvent{.position = 0, .bpm = 137.3},
+                                TempoEvent{.position = 32 * ticksPerBeat, .bpm = 90.0}},
+                     .timeSignatures = {TimeSignatureEvent{.position = 0, .numerator = 7, .denominator = 8},
+                                        TimeSignatureEvent{
+                                            .position = 14 * ticksPerBeat, .numerator = 4, .denominator = 4}}},
+        .mainVolume = 0.7f};
+    project = addTrack(project, {.name = "Bus"});
+    project = addTrack(project, {.name = "Reverb", .mixer = {.volume = 0.0f, .isMuted = true}});
+    project = addTrack(project, {.name = "Drums",
+                                 .clips = {drums, snare},
+                                 .mixer = {.volume = 1.3f,
+                                           .pan = -0.35f,
+                                           .isSoloed = true,
+                                           .output = 1,
+                                           .sends = {Send{.target = 2, .level = 0.4f, .isPreFader = true}}}});
+    project = addTrack(project, {.name = "Kéys ♪",
+                                 .clips = {chords},
+                                 .automation = {volume},
+                                 .mixer = {.pan = 1.0f, .sends = {Send{.target = 2, .level = maxVolume}}}});
     return addTrack(project, {.name = ""});
 }
 
-// A minimal valid file with the given track, to test how one field is read.
-std::string fileWithTrack(const std::string& track)
+// A minimal valid file with the given tracks, to test how one field is read.
+std::string fileWithTrack(const std::string& tracks)
 {
     return R"({"format": "sessionflow-project", "version": 1,
         "tempoMap": {"tempos": [{"position": 0, "bpm": 120}],
                      "timeSignatures": [{"position": 0, "numerator": 4, "denominator": 4}]},
+        "main": {"volume": 1},
         "tracks": [)" +
-           track + "]}";
+           tracks + "]}";
+}
+
+std::string mixerWith(const std::string& output, const std::string& sends)
+{
+    return R"("mixer": {"volume": 1, "pan": 0, "muted": false, "soloed": false, "output": )" + output +
+           R"(, "sends": [)" + sends + "]}";
+}
+
+const std::string s_mixer = mixerWith("null", "");
+
+// A track without clips, with the given id, output and sends.
+std::string routedTrack(int id, const std::string& output, const std::string& sends = "")
+{
+    return R"({"id": )" + std::to_string(id) + R"(, "name": "", "clips": [], "automation": [], )" +
+           mixerWith(output, sends) + "}";
+}
+
+std::string sendTo(int target)
+{
+    return R"({"target": )" + std::to_string(target) + R"(, "level": 1, "preFader": false})";
 }
 
 std::string fileWithClip(const std::string& clip)
 {
-    return fileWithTrack(R"({"name": "A", "automation": [], "clips": [)" + clip + "]}");
+    return fileWithTrack(R"({"id": 1, "name": "A", )" + s_mixer + R"(, "automation": [], "clips": [)" + clip + "]}");
 }
 
 std::string fileWithTempoMap(const std::string& tempoMap)
@@ -124,7 +158,7 @@ TEST_CASE("audio paths follow the project to another directory")
 
     const Project loaded = parseProject(serializeProject(makeSong(), s_projectDirectory), moved);
 
-    CHECK(std::get<AudioClip>(loaded.tracks[0].clips[0]).filePath ==
+    CHECK(std::get<AudioClip>(loaded.tracks[2].clips[0]).filePath ==
           toUtf8((moved / fromUtf8("audio/Drüms 01.wav")).lexically_normal()));
 }
 
@@ -211,8 +245,9 @@ TEST_CASE("files from a newer format version are refused")
 
 TEST_CASE("values the model can't hold are refused with the field that holds them")
 {
-    CHECK_THAT(parseError(fileWithTrack(R"({"clips": [], "automation": []})")), Equals("tracks[0].name is missing"));
-    CHECK_THAT(parseError(fileWithTrack(R"({"name": 5, "clips": [], "automation": []})")),
+    CHECK_THAT(parseError(fileWithTrack(R"({"id": 1, "clips": [], "automation": []})")),
+               Equals("tracks[0].name is missing"));
+    CHECK_THAT(parseError(fileWithTrack(R"({"id": 1, "name": 5, "clips": [], "automation": []})")),
                Equals("tracks[0].name must be a string"));
     CHECK_THAT(parseError(fileWithClip(R"({"type": "video"})")),
                Equals(R"(tracks[0].clips[0].type must be "audio" or "midi", got "video")"));
@@ -225,7 +260,7 @@ TEST_CASE("values the model can't hold are refused with the field that holds the
     CHECK_THAT(parseError(fileWithClip(R"({"type": "audio", "position": 0, "length": 1, "file": "a.wav",
                                           "sourceOffset": 0, "gain": -1})")),
                ContainsSubstring("tracks[0].clips[0].gain must be 0.0 to "));
-    CHECK_THAT(parseError(fileWithTrack(R"({"name": "A", "clips": [],
+    CHECK_THAT(parseError(fileWithTrack(R"({"id": 1, "name": "A", "clips": [], )" + s_mixer + R"(,
                                            "automation": [{"parameter": "volume",
                                                            "points": [{"position": 0, "value": 2}]}]})")),
                Equals("tracks[0].automation[0].points[0].value must be 0.0 to 1.0, got 2"));
@@ -258,4 +293,55 @@ TEST_CASE("a tempo map the time map can't use is refused")
     CHECK_THAT(parseError(fileWithTempoMap(R"({"tempos": [{"position": 0, "bpm": 120}],
         "timeSignatures": [{"position": 0, "numerator": 4, "denominator": 3}]})")),
                Equals("tempoMap.timeSignatures[0].denominator must be a power of two, got 3"));
+}
+
+TEST_CASE("mixer values the model can't hold are refused")
+{
+    const auto mixerError = [](const std::string& mixer)
+    {
+        return parseError(
+            fileWithTrack(R"({"id": 1, "name": "A", "clips": [], "automation": [], "mixer": )" + mixer + "}"));
+    };
+
+    CHECK_THAT(mixerError(R"({"volume": 3, "pan": 0, "muted": false, "soloed": false, "output": null, "sends": []})"),
+               Equals("tracks[0].mixer.volume must be 0.0 to 2.0, got 3"));
+    CHECK_THAT(mixerError(R"({"volume": 1, "pan": -2, "muted": false, "soloed": false, "output": null, "sends": []})"),
+               Equals("tracks[0].mixer.pan must be -1.0 to 1.0, got -2"));
+    CHECK_THAT(mixerError(R"({"volume": 1, "pan": 0, "muted": 1, "soloed": false, "output": null, "sends": []})"),
+               Equals("tracks[0].mixer.muted must be true or false"));
+    CHECK_THAT(parseError(fileWithTrack(routedTrack(0, "null"))),
+               Equals("tracks[0].id must be 1 to 9223372036854775807, got 0"));
+    CHECK_THAT(parseError(R"({"format": "sessionflow-project", "version": 1, "main": {"volume": -1},
+        "tempoMap": {"tempos": [{"position": 0, "bpm": 120}],
+                     "timeSignatures": [{"position": 0, "numerator": 4, "denominator": 4}]}, "tracks": []})"),
+               Equals("main.volume must be 0.0 to 2.0, got -1"));
+}
+
+TEST_CASE("routing to a missing track, twice to one track or in a loop is refused")
+{
+    CHECK_THAT(parseError(fileWithTrack(routedTrack(1, "null") + "," + routedTrack(1, "null"))),
+               Equals("tracks[1].id is used by another track: 1"));
+    CHECK_THAT(parseError(fileWithTrack(routedTrack(1, "7"))), Equals("tracks[0].mixer.output names no track: 7"));
+    CHECK_THAT(parseError(fileWithTrack(routedTrack(1, "null", sendTo(7)))),
+               Equals("tracks[0].mixer.sends[0].target names no track: 7"));
+    CHECK_THAT(parseError(fileWithTrack(routedTrack(1, "1"))),
+               Equals("tracks[0].mixer.output routes track 1 back into itself"));
+    CHECK_THAT(parseError(fileWithTrack(routedTrack(1, "null", sendTo(2)) + "," + routedTrack(2, "3") + "," +
+                                        routedTrack(3, "null", sendTo(1)))),
+               Equals("tracks[0].mixer.sends[0].target routes track 1 back into itself"));
+    CHECK_THAT(
+        parseError(fileWithTrack(routedTrack(1, "null", sendTo(2) + "," + sendTo(2)) + "," + routedTrack(2, "null"))),
+        Equals("tracks[0].mixer.sends[1].target repeats an earlier send's target: 2"));
+}
+
+TEST_CASE("a group track and a return track fed by the same tracks are not a loop")
+{
+    const Project loaded =
+        parseProject(fileWithTrack(routedTrack(1, "null") + "," + routedTrack(2, "null") + "," +
+                                   routedTrack(3, "1", sendTo(2)) + "," + routedTrack(4, "1", sendTo(2))),
+                     s_projectDirectory);
+
+    REQUIRE(loaded.tracks.size() == 4);
+    CHECK(loaded.tracks[2].mixer.output == TrackId{1});
+    CHECK(loaded.tracks[3].mixer.sends[0].target == 2);
 }

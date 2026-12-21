@@ -13,6 +13,7 @@
 #include <random>
 #include <system_error>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -44,6 +45,8 @@ constexpr double s_maxBpm = 1000.0;
 constexpr std::int64_t s_maxMidiValue = 127;
 constexpr std::int64_t s_maxNumerator = 255; // what a MIDI file can hold
 constexpr std::int64_t s_maxDenominator = 64;
+// Ids are written as JSON integers, which this library reads up to int64.
+constexpr std::int64_t s_maxTrackId = std::numeric_limits<std::int64_t>::max();
 
 // Writing.
 
@@ -123,7 +126,26 @@ Json trackToJson(const Track& track, const std::filesystem::path& projectDirecto
         }
         automation.push_back({{"parameter", lane.parameterId}, {"points", std::move(points)}});
     }
-    return {{"name", track.name}, {"clips", std::move(clips)}, {"automation", std::move(automation)}};
+    Json sends = Json::array();
+    for (const Send& send : track.mixer.sends)
+    {
+        sends.push_back({{"target", send.target}, {"level", send.level}, {"preFader", send.isPreFader}});
+    }
+    const Json mixer = {
+        {"volume", track.mixer.volume},
+        {"pan", track.mixer.pan},
+        {"muted", track.mixer.isMuted},
+        {"soloed", track.mixer.isSoloed},
+        {"output", track.mixer.output ? Json(*track.mixer.output) : Json(nullptr)},
+        {"sends", std::move(sends)},
+    };
+    return {
+        {"id", track.id},
+        {"name", track.name},
+        {"mixer", mixer},
+        {"clips", std::move(clips)},
+        {"automation", std::move(automation)},
+    };
 }
 
 Json tempoMapToJson(const TempoMap& tempoMap)
@@ -205,6 +227,20 @@ class Field
             failRange(Json(min).dump(), Json(max).dump());
         }
         return m_value.get<double>();
+    }
+
+    bool boolean() const
+    {
+        if (!m_value.is_boolean())
+        {
+            fail("must be true or false");
+        }
+        return m_value.get<bool>();
+    }
+
+    bool isNull() const noexcept
+    {
+        return m_value.is_null();
     }
 
     std::string text() const
@@ -332,9 +368,48 @@ AutomationLane automationLaneFromJson(const Field& lane)
     return result;
 }
 
+TrackId trackId(const Field& field)
+{
+    return static_cast<TrackId>(field.integer(1, s_maxTrackId));
+}
+
+float volume(const Field& field)
+{
+    return static_cast<float>(field.number(0.0, maxVolume));
+}
+
+TrackMixer trackMixerFromJson(const Field& mixer)
+{
+    TrackMixer result{
+        .volume = volume(mixer["volume"]),
+        .pan = static_cast<float>(mixer["pan"].number(-1.0, 1.0)),
+        .isMuted = mixer["muted"].boolean(),
+        .isSoloed = mixer["soloed"].boolean(),
+    };
+    const Field output = mixer["output"];
+    if (!output.isNull())
+    {
+        result.output = trackId(output);
+    }
+    for (const Field& send : mixer["sends"].elements())
+    {
+        result.sends = std::move(result.sends)
+                           .push_back({
+                               .target = trackId(send["target"]),
+                               .level = volume(send["level"]),
+                               .isPreFader = send["preFader"].boolean(),
+                           });
+    }
+    return result;
+}
+
 Track trackFromJson(const Field& track, const std::filesystem::path& projectDirectory)
 {
-    Track result{.name = track["name"].text()};
+    Track result{
+        .id = trackId(track["id"]),
+        .name = track["name"].text(),
+        .mixer = trackMixerFromJson(track["mixer"]),
+    };
     for (const Field& clip : track["clips"].elements())
     {
         result.clips = std::move(result.clips).push_back(clipFromJson(clip, projectDirectory));
@@ -344,6 +419,52 @@ Track trackFromJson(const Field& track, const std::filesystem::path& projectDire
         result.automation = std::move(result.automation).push_back(automationLaneFromJson(lane));
     }
     return result;
+}
+
+// Every output and send must lead to another track of the project, without a loop back.
+void requireRouting(const Project& project, const std::vector<Field>& trackFields)
+{
+    std::unordered_set<TrackId> ids;
+    for (std::size_t index = 0; index < project.tracks.size(); ++index)
+    {
+        const TrackId id = project.tracks[index].id;
+        if (!ids.insert(id).second)
+        {
+            trackFields[index]["id"].fail("is used by another track: " + std::to_string(id));
+        }
+    }
+
+    auto requireTarget = [&](const Field& field, TrackId from, TrackId target)
+    {
+        if (!ids.contains(target))
+        {
+            field.fail("names no track: " + std::to_string(target));
+        }
+        if (feeds(project, target, from))
+        {
+            field.fail("routes track " + std::to_string(from) + " back into itself");
+        }
+    };
+    for (std::size_t index = 0; index < project.tracks.size(); ++index)
+    {
+        const Track& track = project.tracks[index];
+        const Field mixer = trackFields[index]["mixer"];
+        if (track.mixer.output)
+        {
+            requireTarget(mixer["output"], track.id, *track.mixer.output);
+        }
+        const std::vector<Field> sendFields = mixer["sends"].elements();
+        std::unordered_set<TrackId> targets;
+        for (std::size_t send = 0; send < sendFields.size(); ++send)
+        {
+            const TrackId target = track.mixer.sends[send].target;
+            requireTarget(sendFields[send]["target"], track.id, target);
+            if (!targets.insert(target).second)
+            {
+                sendFields[send]["target"].fail("repeats an earlier send's target: " + std::to_string(target));
+            }
+        }
+    }
 }
 
 // TimeMap needs a first event at tick 0 and strictly rising positions after it.
@@ -529,6 +650,7 @@ std::string serializeProject(const Project& project, const std::filesystem::path
         {"format", s_formatName},
         {"version", projectFileVersion},
         {"tempoMap", tempoMapToJson(project.tempoMap)},
+        {"main", {{"volume", project.mainVolume}}},
         {"tracks", std::move(tracks)},
     };
     return file.dump(2) + "\n";
@@ -559,11 +681,16 @@ Project parseProject(std::string_view json, const std::filesystem::path& project
                                ", this build reads up to " + std::to_string(projectFileVersion));
     }
 
-    Project project{.tempoMap = tempoMapFromJson(root["tempoMap"])};
-    for (const Field& track : root["tracks"].elements())
+    Project project{
+        .tempoMap = tempoMapFromJson(root["tempoMap"]),
+        .mainVolume = volume(root["main"]["volume"]),
+    };
+    const std::vector<Field> trackFields = root["tracks"].elements();
+    for (const Field& track : trackFields)
     {
         project.tracks = std::move(project.tracks).push_back(trackFromJson(track, projectDirectory));
     }
+    requireRouting(project, trackFields);
     return project;
 }
 
