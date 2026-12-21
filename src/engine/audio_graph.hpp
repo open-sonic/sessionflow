@@ -24,6 +24,8 @@ struct GraphNode
     std::shared_ptr<Processor> processor{};
     // Summed into this node's buffer in this order before it processes.
     std::vector<NodeId> inputs{};
+    // Summed into the processor's sidechain input, which is empty without any.
+    std::vector<NodeId> sidechainInputs{};
 };
 
 // A compiled processing graph: nodes in dependency order, each with its own buffer. Built on
@@ -98,10 +100,12 @@ class AudioGraph
     struct Node
     {
         std::shared_ptr<Processor> processor;
-        std::vector<std::uint32_t> inputs;
+        std::vector<std::uint32_t> inputs; // the main ones, then the sidechain ones
+        std::size_t mainInputCount = 0;
         std::vector<DelayLine> delays; // one per input, length 0 where none is needed
         std::vector<std::uint32_t> successors;
         AudioBuffer buffer;
+        AudioBuffer sidechain;   // no channels without sidechain inputs
         SampleCount latency = 0; // at this node's output, counted from the sources
     };
 

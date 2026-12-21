@@ -33,6 +33,7 @@ add_executable(sessionflow_tests
     project_file_tests.cpp
     project_tests.cpp
     resampler_tests.cpp
+    sidechain_tests.cpp
     smoother_tests.cpp
     snapshot_handoff_tests.cpp
     spsc_queue_tests.cpp

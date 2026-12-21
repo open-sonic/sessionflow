@@ -38,18 +38,26 @@ AudioGraph::AudioGraph(const std::vector<GraphNode>& nodes, NodeId output, std::
     };
 
     // Kahn's algorithm. Edges count once per listing, so a node listed twice as an input is
-    // summed twice and waited for twice.
+    // summed twice and waited for twice. Sidechain inputs follow the main ones.
     std::vector<std::vector<std::uint32_t>> inputs(nodes.size());
     std::vector<std::vector<std::uint32_t>> successors(nodes.size());
     std::vector<std::uint32_t> waiting(nodes.size());
     for (std::size_t index = 0; index < nodes.size(); ++index)
     {
-        for (const NodeId input : nodes[index].inputs)
+        const auto connect = [&](NodeId input, const char* role)
         {
-            const std::uint32_t from = find(input, "input");
+            const std::uint32_t from = find(input, role);
             inputs[index].push_back(from);
             successors[from].push_back(static_cast<std::uint32_t>(index));
             ++waiting[index];
+        };
+        for (const NodeId input : nodes[index].inputs)
+        {
+            connect(input, "input");
+        }
+        for (const NodeId input : nodes[index].sidechainInputs)
+        {
+            connect(input, "sidechain input");
         }
     }
     const std::uint32_t outputIndex = find(output, "output");
@@ -87,11 +95,14 @@ AudioGraph::AudioGraph(const std::vector<GraphNode>& nodes, NodeId output, std::
     m_nodes.reserve(nodes.size());
     for (const std::uint32_t original : order)
     {
+        const bool hasSidechain = !nodes[original].sidechainInputs.empty();
         Node node{.processor = nodes[original].processor,
                   .inputs = {},
+                  .mainInputCount = nodes[original].inputs.size(),
                   .delays = {},
                   .successors = {},
                   .buffer = AudioBuffer(channelCount, setup.maxBlockSize),
+                  .sidechain = AudioBuffer(hasSidechain ? channelCount : 0, hasSidechain ? setup.maxBlockSize : 0),
                   .latency = 0};
         // Inputs come earlier in the order, so their latency is known already.
         SampleCount slowestInput = 0;
@@ -127,14 +138,17 @@ void AudioGraph::processNode(std::size_t node, std::size_t frameCount,
     Node& target = m_nodes[node];
     const AudioBufferView audio = target.buffer.view().slice(0, frameCount);
     audio.clear();
+    const AudioBufferView sidechain =
+        target.sidechain.view().slice(0, target.sidechain.channelCount() == 0 ? 0 : frameCount);
+    sidechain.clear();
     for (std::size_t index = 0; index < target.inputs.size(); ++index)
     {
         const AudioBufferView source = m_nodes[target.inputs[index]].buffer.view().slice(0, frameCount);
-        addDelayed(audio, source, target.delays[index]);
+        addDelayed(index < target.mainInputCount ? audio : sidechain, source, target.delays[index]);
     }
     if (target.processor != nullptr)
     {
-        target.processor->process({.audio = audio, .sidechain = {}, .midi = {}, .transport = transport});
+        target.processor->process({.audio = audio, .sidechain = sidechain, .midi = {}, .transport = transport});
     }
 }
 
