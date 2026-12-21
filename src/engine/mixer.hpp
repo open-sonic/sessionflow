@@ -36,8 +36,9 @@ class Mixer
     Mixer(const Mixer&) = delete;
     Mixer& operator=(const Mixer&) = delete;
 
-    // Control thread. Returns a graph for GraphRenderer::publish() when tracks, routing or
-    // sources changed since the last call, nothing otherwise. Throws std::invalid_argument
+    // Control thread. Returns a graph for GraphRenderer::publish() when tracks, routing,
+    // sources or their latency changed since the last call, nothing otherwise. Call it again
+    // when a source reports a new latency, so the graph compensates it. Throws std::invalid_argument
     // when outputs and sends form a loop, and changes nothing then.
     std::optional<AudioGraph> update(const Project& project, const TrackSources& sources);
 
@@ -54,6 +55,7 @@ class Mixer
         TrackId id = 0;
         std::optional<TrackId> output;
         const Processor* source = nullptr;
+        SampleCount sourceLatency = 0;
         std::vector<std::pair<TrackId, bool>> sends; // target, is pre-fader
 
         bool operator==(const TrackRouting&) const = default;
