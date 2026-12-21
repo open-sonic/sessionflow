@@ -1,4 +1,5 @@
 add_library(sessionflow_model
+    history.cpp
     project.cpp
     project_file.cpp
 )
