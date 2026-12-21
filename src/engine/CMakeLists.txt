@@ -1,7 +1,9 @@
 add_library(sessionflow_engine
     audio_device.cpp
+    audio_graph.cpp
     audio_io.cpp
     device_block.cpp
+    graph_renderer.cpp
     metronome.cpp
     time_map.cpp
     transport.cpp

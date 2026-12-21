@@ -10,7 +10,7 @@ One directory and one CMake target per module. Every module starts with a small 
 |---|---|---|---|---|
 | `src/core` | `sessionflow_core` | shared | Audio buffer, MIDI event, sample and tick time, SPSC queue, smoother, real-time marker, spdlog | Shared primitives only |
 | `src/model` | `sessionflow_model` | Engine | Immutable `Project`, tracks, audio and MIDI clips, notes, controller changes, automation lanes and tempo map on immer | Full model, edit commands, undo, project file |
-| `src/engine` | `sessionflow_engine` | Engine | `Processor` contract, `AudioIo` device streams and device listing with RtAudio, `TimeMap`, `Transport` with loop, `Metronome`, `SnapshotHandoff` of versions to the audio thread | Graph, mixer, recording, bounce |
+| `src/engine` | `sessionflow_engine` | Engine | `Processor` contract, `AudioIo` device streams and device listing with RtAudio, `TimeMap`, `Transport` with loop, `Metronome`, `SnapshotHandoff` of versions to the audio thread, `AudioGraph` rendered in parallel by `GraphRenderer` | Mixer, recording, bounce, graph from the model |
 | `src/media` | `sessionflow_media` | Plugins | WAV, FLAC and MP3 decoding and streaming with dr_libs, resampling with r8brain, waveform peak cache | Warping |
 | `src/midi` | `sessionflow_midi` | Plugins | MIDI inputs with libremidi, hot-plugging, timestamped input queues, MIDI file import and export | MIDI input to the audio thread, recording, quantize |
 | `src/plugins` | `sessionflow_plugins` | Plugins | Default VST3 and CLAP folders per platform, `HostedProcessor` and the `runPluginHost()` loop over shared memory, no host executable yet | Host executable, VST3, CLAP, AU, scanner |
@@ -43,6 +43,7 @@ flowchart LR
 | `SampleCount` | `core/time.hpp` | Transport, processors, audio file offsets |
 | `TimeMap` | `engine/time_map.hpp` | Transport, metronome, clip players, automation, UI rulers |
 | `TransportSegment` | `engine/transport.hpp` | Everything that renders on the timeline |
+| `AudioGraph`, `GraphNode` | `engine/audio_graph.hpp` | Everything that builds the processing graph: tracks, mixer, plugins |
 | `SnapshotHandoff` | `engine/snapshot_handoff.hpp` | Project versions and compiled audio graphs on their way to the audio thread |
 | `TickCount`, `ticksPerBeat` | `core/time.hpp` | Model, transport, automation |
 
@@ -54,6 +55,7 @@ Change a contract in its own PR and ask the areas that use it to review.
 |---|---|---|
 | Audio | Reads model snapshots, runs processors, pushes to queues | Allocates, locks, does I/O, logs, throws |
 | UI | Builds edit commands, reads meters and state | Waits on the audio thread |
+| Graph workers | Run graph nodes in parallel with the audio thread during a block | Same as audio |
 | Workers | Disk streaming, peaks, scanning, saving, freeing old snapshots | Touches UI state |
 
 One exception: `HostedProcessor` waits for its plugin host process, bounded by half a block and by the `HostDeadline` that all of them share in one audio callback.
