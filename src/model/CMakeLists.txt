@@ -1,4 +1,5 @@
 add_library(sessionflow_model
+    audio_files.cpp
     autosave.cpp
     history.cpp
     project.cpp
