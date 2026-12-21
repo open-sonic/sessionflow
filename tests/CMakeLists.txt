@@ -11,6 +11,7 @@ FetchContent_MakeAvailable(Catch2)
 add_executable(sessionflow_tests
     audio_buffer_tests.cpp
     audio_file_tests.cpp
+    audio_graph_tests.cpp
     audio_io_tests.cpp
     database_tests.cpp
     device_block_tests.cpp
@@ -25,10 +26,10 @@ add_executable(sessionflow_tests
     peak_cache_tests.cpp
     plugin_folders_tests.cpp
     project_file_tests.cpp
-    project_snapshots_tests.cpp
     project_tests.cpp
     resampler_tests.cpp
     smoother_tests.cpp
+    snapshot_handoff_tests.cpp
     spsc_queue_tests.cpp
     time_map_tests.cpp
     time_tests.cpp
