@@ -1,4 +1,5 @@
 add_library(sessionflow_model
+    autosave.cpp
     project.cpp
     project_file.cpp
 )
