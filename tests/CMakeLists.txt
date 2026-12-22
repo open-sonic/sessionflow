@@ -14,6 +14,7 @@ add_executable(sessionflow_tests
     audio_files_tests.cpp
     audio_graph_tests.cpp
     audio_io_tests.cpp
+    automation_tests.cpp
     autosave_tests.cpp
     database_tests.cpp
     delay_compensation_tests.cpp

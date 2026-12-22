@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <variant>
 
 namespace sessionflow
@@ -63,18 +64,30 @@ struct AudioClip
 
 using Clip = std::variant<AudioClip, MidiClip>;
 
+using TrackId = std::uint64_t;
+
 struct AutomationPoint
 {
     TickCount position = 0;
     double value = 0.0; // normalized 0 to 1, the parameter maps it to its own range
+    // Bends the way to the next point, -1 to 1. 0 is a straight line, above 0 the value
+    // changes slowly first and fast at the end, below 0 the other way round.
+    double curve = 0.0;
 
     bool operator==(const AutomationPoint&) const = default;
 };
 
+// Values of a track's mixer parameters are normalized: volume and send levels run 0 to
+// maxVolume, pan -1 to 1.
+inline constexpr std::string_view volumeParameter = "volume";
+inline constexpr std::string_view panParameter = "pan";
+// The lane of the track's send to target.
+std::string sendParameter(TrackId target);
+
 struct AutomationLane
 {
     std::string parameterId{};
-    immer::flex_vector<AutomationPoint> points{};
+    immer::flex_vector<AutomationPoint> points{}; // sorted by position
 
     bool operator==(const AutomationLane&) const = default;
 };
@@ -104,8 +117,6 @@ struct TempoMap
 
     bool operator==(const TempoMap&) const = default;
 };
-
-using TrackId = std::uint64_t;
 
 // Linear gain of about +6 dB, the highest volume and send level.
 constexpr float maxVolume = 2.0f;

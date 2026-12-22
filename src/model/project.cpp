@@ -23,6 +23,11 @@ Project addTrack(const Project& project, Track track)
     return result;
 }
 
+std::string sendParameter(TrackId target)
+{
+    return "send/" + std::to_string(target);
+}
+
 const Track* findTrack(const Project& project, TrackId id)
 {
     for (const Track& track : project.tracks)

@@ -1,15 +1,21 @@
 #include "engine/mixer.hpp"
 
 #include "core/smoother.hpp"
+#include "engine/automation.hpp"
 #include "engine/level_meter.hpp"
+#include "engine/snapshot_handoff.hpp"
 
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <limits>
 #include <numbers>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_set>
+#include <vector>
 
 namespace sessionflow
 {
@@ -91,12 +97,14 @@ std::unordered_set<TrackId> audibleTracks(const Project& project)
 
 } // namespace
 
-// Scales each channel by a ramped gain. Track faders, sends and the main bus all use it.
-// Faders and the main bus also meter what they put out.
+// Applies volume, pan and mute, ramped. Track faders, sends and the main bus all use it.
+// Faders and the main bus also meter what they put out. Automation, where a strip has it,
+// sets volume and pan sample by sample instead.
 class Mixer::Strip final : public Processor
 {
   public:
-    explicit Strip(std::shared_ptr<LevelMeter> meter = nullptr) : m_meter(std::move(meter))
+    Strip(std::size_t channelCount, std::shared_ptr<LevelMeter> meter)
+        : m_channelCount(channelCount), m_meter(std::move(meter))
     {
     }
 
@@ -105,20 +113,43 @@ class Mixer::Strip final : public Processor
         return m_meter;
     }
 
-    // Any thread. Channels past the second take the left gain.
-    void setGains(Gains gains) noexcept
+    // Any thread.
+    void setLevels(float volume, float pan, bool isAudible) noexcept
     {
-        m_targets[0].store(gains.left, std::memory_order_relaxed);
-        m_targets[1].store(gains.right, std::memory_order_relaxed);
+        m_targetVolume.store(volume, std::memory_order_relaxed);
+        m_targetPan.store(pan, std::memory_order_relaxed);
+        m_targetAudibility.store(isAudible ? 1.0f : 0.0f, std::memory_order_relaxed);
+    }
+
+    // Control thread. Hands new curves to the audio thread when the lanes or the tempo map
+    // changed, and frees curves it no longer uses.
+    void setAutomation(const AutomationLane& volume, const AutomationLane& pan, const TempoMap& tempoMap,
+                       double sampleRate)
+    {
+        m_automation.collect();
+        if (volume == m_volumeLane && pan == m_panLane && tempoMap == m_tempoMap)
+        {
+            return;
+        }
+        m_volumeLane = volume;
+        m_panLane = pan;
+        m_tempoMap = tempoMap;
+        const TimeMap timeMap(tempoMap, sampleRate);
+        m_automation.publish({.volume = AutomationCurve(volume, timeMap), .pan = AutomationCurve(pan, timeMap)});
     }
 
     void prepare(const ProcessSetup& setup) override
     {
-        for (std::size_t side = 0; side < m_gains.size(); ++side)
+        const auto start = [&](LinearSmoother& smoother, const std::atomic<float>& target)
         {
-            m_gains[side].prepare(setup.sampleRate, s_rampSeconds);
-            m_gains[side].snapTo(m_targets[side].load(std::memory_order_relaxed));
-        }
+            smoother.prepare(setup.sampleRate, s_rampSeconds);
+            smoother.snapTo(target.load(std::memory_order_relaxed));
+        };
+        start(m_volume, m_targetVolume);
+        start(m_pan, m_targetPan);
+        start(m_audibility, m_targetAudibility);
+        m_automatedVolume.assign(setup.maxBlockSize, 0.0f);
+        m_automatedPan.assign(setup.maxBlockSize, 0.0f);
         if (m_meter != nullptr)
         {
             m_meter->prepare(setup.sampleRate);
@@ -127,18 +158,43 @@ class Mixer::Strip final : public Processor
 
     void process(const ProcessBlock& block) noexcept SESSIONFLOW_NONBLOCKING override
     {
-        for (std::size_t side = 0; side < m_gains.size(); ++side)
-        {
-            m_gains[side].setTarget(m_targets[side].load(std::memory_order_relaxed));
-        }
+        m_volume.setTarget(m_targetVolume.load(std::memory_order_relaxed));
+        m_pan.setTarget(m_targetPan.load(std::memory_order_relaxed));
+        m_audibility.setTarget(m_targetAudibility.load(std::memory_order_relaxed));
+
         const AudioBufferView audio = block.audio;
-        for (std::size_t frame = 0; frame < audio.frameCount(); ++frame)
+        const std::size_t frameCount = audio.frameCount();
+        const Automation& automation = m_automation.acquire();
+        const std::span<float> automatedVolume(m_automatedVolume.data(), frameCount);
+        const std::span<float> automatedPan(m_automatedPan.data(), frameCount);
+        automation.volume.fill(block.transport.position, automatedVolume);
+        automation.pan.fill(block.transport.position, automatedPan);
+
+        float balancedPan = std::numeric_limits<float>::quiet_NaN();
+        Gains balance;
+        for (std::size_t frame = 0; frame < frameCount; ++frame)
         {
-            const float left = m_gains[0].next();
-            const float right = m_gains[1].next();
+            float volume = m_volume.next();
+            float pan = m_pan.next();
+            const float audibility = m_audibility.next();
+            if (!automation.volume.isEmpty())
+            {
+                volume = automatedVolume[frame] * maxVolume;
+            }
+            if (!automation.pan.isEmpty())
+            {
+                pan = automatedPan[frame] * 2.0f - 1.0f;
+            }
+            // Pan rarely moves within a block, and the cosine is the expensive part.
+            if (pan != balancedPan)
+            {
+                balance = panned(1.0f, pan, m_channelCount);
+                balancedPan = pan;
+            }
+            const float gain = volume * audibility;
             for (std::size_t channel = 0; channel < audio.channelCount(); ++channel)
             {
-                audio.channel(channel)[frame] *= channel == 1 ? right : left;
+                audio.channel(channel)[frame] *= gain * (channel == 1 ? balance.right : balance.left);
             }
         }
         if (m_meter != nullptr)
@@ -148,14 +204,36 @@ class Mixer::Strip final : public Processor
     }
 
   private:
+    struct Automation
+    {
+        AutomationCurve volume;
+        AutomationCurve pan;
+    };
+
+    std::size_t m_channelCount;
     std::shared_ptr<LevelMeter> m_meter;
-    std::array<std::atomic<float>, 2> m_targets{};
-    std::array<LinearSmoother, 2> m_gains{};
+
+    std::atomic<float> m_targetVolume{1.0f};
+    std::atomic<float> m_targetPan{0.0f};
+    std::atomic<float> m_targetAudibility{1.0f};
+    SnapshotHandoff<const Automation> m_automation;
+
+    // Control thread: what the published curves were built from.
+    AutomationLane m_volumeLane;
+    AutomationLane m_panLane;
+    TempoMap m_tempoMap;
+
+    // Audio thread.
+    LinearSmoother m_volume;
+    LinearSmoother m_pan;
+    LinearSmoother m_audibility;
+    std::vector<float> m_automatedVolume;
+    std::vector<float> m_automatedPan;
 };
 
 Mixer::Mixer(std::size_t channelCount, const ProcessSetup& setup)
     : m_channelCount(channelCount), m_setup(setup),
-      m_main(std::make_shared<Strip>(std::make_shared<LevelMeter>(channelCount)))
+      m_main(std::make_shared<Strip>(channelCount, std::make_shared<LevelMeter>(channelCount)))
 {
 }
 
@@ -230,7 +308,8 @@ std::optional<AudioGraph> Mixer::update(const Project& project, const TrackSourc
         {
             return existing->second;
         }
-        auto strip = std::make_shared<Strip>(isMetered ? std::make_shared<LevelMeter>(m_channelCount) : nullptr);
+        auto strip =
+            std::make_shared<Strip>(m_channelCount, isMetered ? std::make_shared<LevelMeter>(m_channelCount) : nullptr);
         added.push_back(strip.get());
         return strip;
     };
@@ -275,19 +354,35 @@ std::shared_ptr<LevelMeter> Mixer::mainMeter() const
 
 void Mixer::applyLevels(const Project& project)
 {
+    static const AutomationLane none;
+    const auto lane = [](const Track& track, std::string_view parameter) -> const AutomationLane&
+    {
+        for (const AutomationLane& candidate : track.automation)
+        {
+            if (candidate.parameterId == parameter)
+            {
+                return candidate;
+            }
+        }
+        return none;
+    };
+
     const std::unordered_set<TrackId> audible = audibleTracks(project);
+    const double sampleRate = m_setup.sampleRate;
     for (const Track& track : project.tracks)
     {
         const bool isAudible = audible.contains(track.id);
-        const float volume = isAudible ? track.mixer.volume : 0.0f;
-        m_faders.at(track.id)->setGains(panned(volume, track.mixer.pan, m_channelCount));
+        Strip& fader = *m_faders.at(track.id);
+        fader.setLevels(track.mixer.volume, track.mixer.pan, isAudible);
+        fader.setAutomation(lane(track, volumeParameter), lane(track, panParameter), project.tempoMap, sampleRate);
         for (const Send& send : track.mixer.sends)
         {
-            const float level = isAudible ? send.level : 0.0f;
-            m_sends.at({track.id, send.target})->setGains({level, level});
+            Strip& level = *m_sends.at({track.id, send.target});
+            level.setLevels(send.level, 0.0f, isAudible);
+            level.setAutomation(lane(track, sendParameter(send.target)), none, project.tempoMap, sampleRate);
         }
     }
-    m_main->setGains({project.mainVolume, project.mainVolume});
+    m_main->setLevels(project.mainVolume, 0.0f, true);
 }
 
 AudioGraph Mixer::buildGraph(const Project& project, const TrackSources& sources) const

@@ -1,6 +1,7 @@
 add_library(sessionflow_engine
     audio_device.cpp
     audio_graph.cpp
+    automation.cpp
     audio_io.cpp
     device_block.cpp
     graph_renderer.cpp

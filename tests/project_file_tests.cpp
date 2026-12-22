@@ -49,8 +49,9 @@ Project makeSong()
                                              ControlChange{.position = 0, .controller = 100, .value = 0},
                                              ControlChange{.position = 7, .controller = 7, .value = 127}}};
     const AutomationLane volume{.parameterId = "volume",
-                                .points = {AutomationPoint{.position = 0, .value = 0.1},
-                                           AutomationPoint{.position = ticksPerBeat, .value = 1.0 / 3.0}}};
+                                .points = {AutomationPoint{.position = 0, .value = 0.1, .curve = -0.3},
+                                           AutomationPoint{.position = ticksPerBeat, .value = 1.0 / 3.0},
+                                           AutomationPoint{.position = ticksPerBeat, .value = 1.0, .curve = 1.0}}};
 
     Project project{
         .tempoMap = {.tempos = {TempoEvent{.position = 0, .bpm = 137.3},
@@ -278,6 +279,20 @@ TEST_CASE("notes and controller changes out of order are refused")
         "controlChanges": [{"position": 5, "controller": 1, "value": 0},
                            {"position": 4, "controller": 1, "value": 0}]})")),
                Equals("tracks[0].clips[0].controlChanges[1] is out of order"));
+}
+
+TEST_CASE("automation points out of order or with a curve past its range are refused")
+{
+    const auto laneError = [](const std::string& points)
+    {
+        return parseError(fileWithTrack(R"({"id": 1, "name": "A", "clips": [], )" + s_mixer +
+                                        R"(, "automation": [{"parameter": "volume", "points": [)" + points + "]}]}"));
+    };
+
+    CHECK_THAT(laneError(R"({"position": 5, "value": 0, "curve": 0}, {"position": 4, "value": 0, "curve": 0})"),
+               Equals("tracks[0].automation[0].points[1] is out of order"));
+    CHECK_THAT(laneError(R"({"position": 0, "value": 0, "curve": 1.5})"),
+               Equals("tracks[0].automation[0].points[0].curve must be -1.0 to 1.0, got 1.5"));
 }
 
 TEST_CASE("a tempo map the time map can't use is refused")
