@@ -17,6 +17,7 @@ add_executable(sessionflow_tests
     autosave_tests.cpp
     clip_streamer_tests.cpp
     database_tests.cpp
+    delay_compensation_tests.cpp
     device_block_tests.cpp
     device_listing_tests.cpp
     gain_tests.cpp
@@ -33,6 +34,7 @@ add_executable(sessionflow_tests
     project_file_tests.cpp
     project_tests.cpp
     resampler_tests.cpp
+    sidechain_tests.cpp
     smoother_tests.cpp
     snapshot_handoff_tests.cpp
     spsc_queue_tests.cpp

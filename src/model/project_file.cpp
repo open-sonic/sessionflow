@@ -138,6 +138,7 @@ Json trackToJson(const Track& track, const std::filesystem::path& projectDirecto
         {"soloed", track.mixer.isSoloed},
         {"output", track.mixer.output ? Json(*track.mixer.output) : Json(nullptr)},
         {"sends", std::move(sends)},
+        {"sidechain", track.mixer.sidechain ? Json(*track.mixer.sidechain) : Json(nullptr)},
     };
     return {
         {"id", track.id},
@@ -391,6 +392,11 @@ TrackMixer trackMixerFromJson(const Field& mixer)
     {
         result.output = trackId(output);
     }
+    const Field sidechain = mixer["sidechain"];
+    if (!sidechain.isNull())
+    {
+        result.sidechain = trackId(sidechain);
+    }
     for (const Field& send : mixer["sends"].elements())
     {
         result.sends = std::move(result.sends)
@@ -421,7 +427,8 @@ Track trackFromJson(const Field& track, const std::filesystem::path& projectDire
     return result;
 }
 
-// Every output and send must lead to another track of the project, without a loop back.
+// Every output, send and sidechain must connect to another track of the project, without a
+// loop back.
 void requireRouting(const Project& project, const std::vector<Field>& trackFields)
 {
     std::unordered_set<TrackId> ids;
@@ -462,6 +469,19 @@ void requireRouting(const Project& project, const std::vector<Field>& trackField
             if (!targets.insert(target).second)
             {
                 sendFields[send]["target"].fail("repeats an earlier send's target: " + std::to_string(target));
+            }
+        }
+        if (track.mixer.sidechain)
+        {
+            const Field field = mixer["sidechain"];
+            const TrackId source = *track.mixer.sidechain;
+            if (!ids.contains(source))
+            {
+                field.fail("names no track: " + std::to_string(source));
+            }
+            if (feeds(project, track.id, source))
+            {
+                field.fail("routes track " + std::to_string(track.id) + " back into itself");
             }
         }
     }

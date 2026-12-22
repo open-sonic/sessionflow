@@ -22,7 +22,7 @@ namespace sessionflow
 using TrackSources = std::unordered_map<TrackId, std::shared_ptr<Processor>>;
 
 // Builds the mixer part of the audio graph from a project: volume, pan, mute and solo per
-// track, sends, group tracks and the main bus.
+// track, sends, group tracks, sidechains and the main bus.
 //
 // Volume, pan, mute, solo and send levels reach the running processors without a new graph
 // and ramp over 20 ms instead of clicking. A rebuilt graph keeps the processors, so a routing
@@ -36,9 +36,11 @@ class Mixer
     Mixer(const Mixer&) = delete;
     Mixer& operator=(const Mixer&) = delete;
 
-    // Control thread. Returns a graph for GraphRenderer::publish() when tracks, routing or
-    // sources changed since the last call, nothing otherwise. Throws std::invalid_argument
-    // when outputs and sends form a loop, and changes nothing then.
+    // Control thread. Returns a graph for GraphRenderer::publish() when tracks, routing,
+    // sources or their latency changed since the last call, nothing otherwise. Call it again
+    // when a source reports a new latency, so the graph compensates it. Throws std::invalid_argument
+    // when outputs, sends and sidechains form a loop or name a missing track, and changes
+    // nothing then.
     std::optional<AudioGraph> update(const Project& project, const TrackSources& sources);
 
     // Control thread. Levels after volume and pan, for any thread to read. Null for a track
@@ -54,7 +56,9 @@ class Mixer
         TrackId id = 0;
         std::optional<TrackId> output;
         const Processor* source = nullptr;
+        SampleCount sourceLatency = 0;
         std::vector<std::pair<TrackId, bool>> sends; // target, is pre-fader
+        std::optional<TrackId> sidechain;
 
         bool operator==(const TrackRouting&) const = default;
     };

@@ -68,10 +68,11 @@ Project makeSong()
                                            .isSoloed = true,
                                            .output = 1,
                                            .sends = {Send{.target = 2, .level = 0.4f, .isPreFader = true}}}});
-    project = addTrack(project, {.name = "Kéys ♪",
-                                 .clips = {chords},
-                                 .automation = {volume},
-                                 .mixer = {.pan = 1.0f, .sends = {Send{.target = 2, .level = maxVolume}}}});
+    project =
+        addTrack(project, {.name = "Kéys ♪",
+                           .clips = {chords},
+                           .automation = {volume},
+                           .mixer = {.pan = 1.0f, .sends = {Send{.target = 2, .level = maxVolume}}, .sidechain = 3}});
     return addTrack(project, {.name = ""});
 }
 
@@ -86,19 +87,20 @@ std::string fileWithTrack(const std::string& tracks)
            tracks + "]}";
 }
 
-std::string mixerWith(const std::string& output, const std::string& sends)
+std::string mixerWith(const std::string& output, const std::string& sends, const std::string& sidechain = "null")
 {
     return R"("mixer": {"volume": 1, "pan": 0, "muted": false, "soloed": false, "output": )" + output +
-           R"(, "sends": [)" + sends + "]}";
+           R"(, "sends": [)" + sends + R"(], "sidechain": )" + sidechain + "}";
 }
 
 const std::string s_mixer = mixerWith("null", "");
 
-// A track without clips, with the given id, output and sends.
-std::string routedTrack(int id, const std::string& output, const std::string& sends = "")
+// A track without clips, with the given id, output, sends and sidechain.
+std::string routedTrack(int id, const std::string& output, const std::string& sends = "",
+                        const std::string& sidechain = "null")
 {
     return R"({"id": )" + std::to_string(id) + R"(, "name": "", "clips": [], "automation": [], )" +
-           mixerWith(output, sends) + "}";
+           mixerWith(output, sends, sidechain) + "}";
 }
 
 std::string sendTo(int target)
@@ -332,6 +334,12 @@ TEST_CASE("routing to a missing track, twice to one track or in a loop is refuse
     CHECK_THAT(
         parseError(fileWithTrack(routedTrack(1, "null", sendTo(2) + "," + sendTo(2)) + "," + routedTrack(2, "null"))),
         Equals("tracks[0].mixer.sends[1].target repeats an earlier send's target: 2"));
+    CHECK_THAT(parseError(fileWithTrack(routedTrack(1, "null", "", "7"))),
+               Equals("tracks[0].mixer.sidechain names no track: 7"));
+    CHECK_THAT(parseError(fileWithTrack(routedTrack(1, "null", "", "1"))),
+               Equals("tracks[0].mixer.sidechain routes track 1 back into itself"));
+    CHECK_THAT(parseError(fileWithTrack(routedTrack(1, "2", "", "2") + "," + routedTrack(2, "null"))),
+               Equals("tracks[0].mixer.output routes track 1 back into itself"));
 }
 
 TEST_CASE("a group track and a return track fed by the same tracks are not a loop")
