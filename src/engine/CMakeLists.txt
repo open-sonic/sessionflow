@@ -4,6 +4,7 @@ add_library(sessionflow_engine
     audio_io.cpp
     clip_streamer.cpp
     device_block.cpp
+    engine.cpp
     graph_renderer.cpp
     level_meter.cpp
     mixer.cpp
