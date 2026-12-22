@@ -1,4 +1,9 @@
+#include "core/utf8_path.hpp"
 #include "core/version.hpp"
+#include "engine/audio_io.hpp"
+#include "engine/engine.hpp"
+#include "engine/time_map.hpp"
+#include "media/audio_file.hpp"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -7,6 +12,11 @@
 #include <imgui_impl_sdlrenderer3.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <optional>
+#include <string>
 #include <string_view>
 
 namespace
@@ -29,12 +39,83 @@ constexpr const char* s_rendererDriver = "metal";
 constexpr const char* s_rendererDriver = "opengl";
 #endif
 
+constexpr std::size_t s_channelCount = 2;
+// One track for now, the audio thread alone keeps up with it.
+constexpr std::size_t s_graphWorkers = 0;
+
 struct App
 {
     SDL_Renderer* renderer = nullptr;
     std::string_view version;
     bool drawing = false;
+    sessionflow::Engine engine{s_channelCount, s_graphWorkers};
+    sessionflow::AudioIo audio;
+    std::string playbackError;
 };
+
+// Plays file from the timeline start on the default output, at the file's sample rate.
+void startPlayback(App& app, const std::filesystem::path& file)
+{
+    using namespace sessionflow;
+    const std::optional<AudioFileReader> reader = AudioFileReader::open(file);
+    if (!reader)
+    {
+        app.playbackError = "can't read " + toUtf8(file);
+        return;
+    }
+    const AudioStreamConfig config{.sampleRate = static_cast<unsigned int>(reader->sampleRate())};
+    const std::optional<AudioStreamInfo> stream = app.audio.start(config, app.engine);
+    if (!stream)
+    {
+        app.playbackError = app.audio.lastError();
+        spdlog::error("audio stream failed: {}", app.playbackError);
+        return;
+    }
+    spdlog::info("audio {} on {}, {} Hz, {} frames", stream->api, stream->outputDeviceName, stream->sampleRate,
+                 stream->bufferFrames);
+    Project project;
+    const TimeMap timeMap(project.tempoMap, reader->sampleRate());
+    const auto length = static_cast<TickCount>(std::ceil(timeMap.ticksAt(static_cast<double>(reader->frameCount()))));
+    Track track{.name = toUtf8(file.filename())};
+    track.clips =
+        std::move(track.clips).push_back(AudioClip{.position = 0, .length = length, .filePath = toUtf8(file)});
+    app.engine.setProject(addTrack(project, track));
+    if (!app.engine.unplayableFiles().empty())
+    {
+        app.playbackError = "can't play " + toUtf8(file);
+    }
+}
+
+void drawTransport(App& app)
+{
+    using namespace sessionflow;
+    ImGui::Begin("Transport");
+    if (!app.playbackError.empty())
+    {
+        ImGui::TextUnformatted(app.playbackError.c_str());
+    }
+    else if (!app.audio.isRunning())
+    {
+        ImGui::TextUnformatted("Start with an audio file to play it");
+    }
+    else
+    {
+        Transport& transport = app.engine.transport();
+        if (ImGui::Button("Play"))
+        {
+            transport.play();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Stop"))
+        {
+            transport.stop();
+            transport.locate(0);
+        }
+        ImGui::SameLine();
+        ImGui::Text("%lld", static_cast<long long>(transport.displayPosition()));
+    }
+    ImGui::End();
+}
 
 SDL_Renderer* createRenderer(SDL_Window* window)
 {
@@ -64,6 +145,7 @@ void drawFrame(App& app)
     ImGui::Begin("Sessionflow");
     ImGui::Text("Version %.*s", static_cast<int>(app.version.size()), app.version.data());
     ImGui::End();
+    drawTransport(app);
 
     ImGui::Render();
     SDL_SetRenderDrawColor(app.renderer, s_background[0], s_background[1], s_background[2], SDL_ALPHA_OPAQUE);
@@ -88,7 +170,7 @@ bool SDLCALL redrawOnExpose(void* userData, SDL_Event* event)
 
 } // namespace
 
-int main(int, char**)
+int main(int argc, char** argv)
 {
     App app;
     app.version = sessionflow::version();
@@ -118,6 +200,11 @@ int main(int, char**)
     ImGui_ImplSDL3_InitForSDLRenderer(window, app.renderer);
     ImGui_ImplSDLRenderer3_Init(app.renderer);
     SDL_AddEventWatch(redrawOnExpose, &app);
+    if (argc > 1)
+    {
+        // SDL hands argv over as UTF-8 on every platform.
+        startPlayback(app, sessionflow::fromUtf8(argv[1]));
+    }
 
     bool running = true;
     int framesToDraw = s_framesAfterInput;
@@ -138,6 +225,16 @@ int main(int, char**)
             } while (SDL_PollEvent(&event));
             framesToDraw = s_framesAfterInput;
         }
+        if (app.audio.isRunning())
+        {
+            app.audio.poll();
+            app.engine.collect();
+            // The playhead moves without input, so keep drawing while it plays.
+            if (app.engine.transport().isPlayingForDisplay())
+            {
+                framesToDraw = std::max(framesToDraw, 1);
+            }
+        }
         if (framesToDraw == 0)
         {
             continue;
@@ -146,6 +243,7 @@ int main(int, char**)
         drawFrame(app);
     }
 
+    app.audio.stop();
     SDL_RemoveEventWatch(redrawOnExpose, &app);
     ImGui_ImplSDLRenderer3_Shutdown();
     ImGui_ImplSDL3_Shutdown();
