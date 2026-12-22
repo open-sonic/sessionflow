@@ -131,6 +131,9 @@ struct TrackMixer
     // The group track this track plays into. Empty for the main bus.
     std::optional<TrackId> output{};
     immer::flex_vector<Send> sends{}; // at most one per target
+    // The track whose signal, after its devices and before its volume, reaches the sidechain
+    // input of this track's devices. Keeps working while that track is muted or turned down.
+    std::optional<TrackId> sidechain{};
 
     bool operator==(const TrackMixer&) const = default;
 };
@@ -163,8 +166,8 @@ Project addTrack(const Project& project, Track track);
 // Null when no track has id.
 const Track* findTrack(const Project& project, TrackId id);
 
-// Whether the audio of track from reaches track to through outputs and sends, or from is to.
-// Routing to into from would then make a loop.
+// Whether the audio of track from reaches track to through outputs, sends and sidechains, or
+// from is to. Routing to into from would then make a loop.
 bool feeds(const Project& project, TrackId from, TrackId to);
 
 } // namespace sessionflow

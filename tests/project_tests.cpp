@@ -63,13 +63,16 @@ TEST_CASE("added tracks get ids no other track has")
     CHECK(findTrack(project, 1) == nullptr);
 }
 
-TEST_CASE("feeds follows outputs and sends to every track a signal reaches")
+TEST_CASE("feeds follows outputs, sends and sidechains to every track a signal reaches")
 {
     Project project = addTrack({}, {.name = "Group"});
     project = addTrack(project, {.name = "Return", .mixer = {.output = 1}});
     project = addTrack(project, {.name = "Kick", .mixer = {.sends = {Send{.target = 2}}}});
     project = addTrack(project, {.name = "Other"});
+    project = addTrack(project, {.name = "Ducked", .mixer = {.sidechain = 3}});
 
+    CHECK(feeds(project, 3, 5));
+    CHECK_FALSE(feeds(project, 5, 3));
     CHECK(feeds(project, 3, 2));
     CHECK(feeds(project, 3, 1));
     CHECK(feeds(project, 3, 3));

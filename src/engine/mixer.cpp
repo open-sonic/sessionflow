@@ -174,6 +174,7 @@ std::optional<AudioGraph> Mixer::update(const Project& project, const TrackSourc
             .source = source == sources.end() ? nullptr : source->second.get(),
             .sourceLatency = source == sources.end() ? 0 : source->second->latency(),
             .sends = {},
+            .sidechain = track.mixer.sidechain,
         });
         for (const Send& send : track.mixer.sends)
         {
@@ -189,20 +190,31 @@ std::optional<AudioGraph> Mixer::update(const Project& project, const TrackSourc
 
     for (const Track& track : project.tracks)
     {
-        const auto requireNoLoop = [&](TrackId target)
+        // A sidechain runs from the other track into this one, outputs and sends the other way.
+        const auto requireRoute = [&](TrackId from, TrackId to)
         {
-            if (feeds(project, target, track.id))
+            const TrackId other = from == track.id ? to : from;
+            if (findTrack(project, other) == nullptr)
+            {
+                throw std::invalid_argument("track " + std::to_string(track.id) + " routes to missing track " +
+                                            std::to_string(other));
+            }
+            if (feeds(project, to, from))
             {
                 throw std::invalid_argument("track " + std::to_string(track.id) + " routes back into itself");
             }
         };
         if (track.mixer.output)
         {
-            requireNoLoop(*track.mixer.output);
+            requireRoute(track.id, *track.mixer.output);
         }
         for (const Send& send : track.mixer.sends)
         {
-            requireNoLoop(send.target);
+            requireRoute(track.id, send.target);
+        }
+        if (track.mixer.sidechain)
+        {
+            requireRoute(*track.mixer.sidechain, track.id);
         }
     }
 
@@ -281,7 +293,8 @@ void Mixer::applyLevels(const Project& project)
 AudioGraph Mixer::buildGraph(const Project& project, const TrackSources& sources) const
 {
     // Two nodes per track. The input sums what members and sends feed the track and runs its
-    // source. The fader applies volume and pan, and feeds a group track or the main bus.
+    // source. The fader applies volume and pan, and feeds a group track or the main bus. A
+    // sidechain taps the other track's input node, after its source and before its fader.
     std::unordered_map<TrackId, NodeId> inputNodes;
     std::unordered_map<TrackId, NodeId> faderNodes;
     NodeId nextNode = 0;
@@ -321,6 +334,8 @@ AudioGraph Mixer::buildGraph(const Project& project, const TrackSources& sources
             .id = inputNodes.at(track.id),
             .processor = source == sources.end() ? nullptr : source->second,
             .inputs = fed == feeding.end() ? std::vector<NodeId>{} : fed->second,
+            .sidechainInputs = track.mixer.sidechain ? std::vector<NodeId>{inputNodes.at(*track.mixer.sidechain)}
+                                                     : std::vector<NodeId>{},
         });
     }
     const NodeId output = main.id;
